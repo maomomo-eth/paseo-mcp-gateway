@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.gateway/
+.sandbox-*/
+.integration-*/
+.env*
+*.pem
+*.key
+*.token
+*.log
+config.json
+audit.json
+.trash/
+.paseo-mcp-gateway/

@@ -1,0 +1,42 @@
+import { z } from "zod";
+import { idSchema } from "../../shared/types";
+import type { Bridge } from "../paseo-bridge";
+import type { Register } from "../mcp-server";
+
+export function agentTools(add: Register, bridge: Bridge) {
+  const agentId = z.string().min(1).max(200);
+  const prompt = z.string().trim().min(1).max(64000);
+  add("paseo_list_providers", "列出可用 Provider 与模型", {}, () =>
+    bridge.list(),
+  );
+  add(
+    "paseo_spawn_agent",
+    "在授权项目中启动 Agent",
+    {
+      projectId: idSchema,
+      provider: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+      model: z.string().min(1).max(200).optional(),
+      prompt,
+      worktree: z.boolean().optional(),
+    },
+    ({ projectId, ...task }) => bridge.spawn(projectId, task),
+  );
+  add(
+    "paseo_send_prompt",
+    "追加指令，当前任务不中断",
+    { agentId, prompt },
+    (a) => bridge.send(a.agentId, a.prompt),
+  );
+  add("paseo_get_agent_status", "查询当前状态与最新输出", { agentId }, (a) =>
+    bridge.status(a.agentId),
+  );
+  add(
+    "paseo_wait_agent",
+    "等待当前轮次结束或返回进度",
+    {
+      agentId,
+      timeoutMs: z.number().int().min(1).max(120000).default(30000),
+    },
+    (a, signal) => bridge.wait(a.agentId, a.timeoutMs, signal),
+  );
+}

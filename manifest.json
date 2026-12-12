@@ -1,0 +1,6 @@
+{
+  "id": "paseo-mcp-gateway",
+  "name": "MCP Gateway",
+  "description": "管理外部 MCP 连接、项目授权和调用审计。",
+  "requirements": { "paseo": ">=0.21.1" }
+}
