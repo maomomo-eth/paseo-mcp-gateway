@@ -58,7 +58,8 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       ],
     }),
   );
-  const gateway = new Gateway(store, new MockAdapter());
+  const adapter = new MockAdapter();
+  const gateway = new Gateway(store, adapter);
   const client = new Client({ name: "test", version: "1" });
   t.after(async () => {
     await client.close();
@@ -108,7 +109,17 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
   await client.connect(
     new StreamableHTTPClientTransport(url, { requestInit: { headers } }),
   );
-  assert.equal((await client.listTools()).tools.length, 20);
+  const { tools } = await client.listTools();
+  assert.equal(tools.length, 23);
+  for (const name of [
+    "git_worktree_list",
+    "paseo_list_workspaces",
+    "paseo_list_agents",
+  ]) {
+    const hints = tools.find((tool) => tool.name === name)?.annotations;
+    assert.equal(hints?.readOnlyHint, true);
+    assert.equal(hints.destructiveHint, false);
+  }
   async function call(
     name: string,
     args: Record<string, unknown>,
@@ -174,6 +185,116 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       { ...pid, action: "checkout", branchName: "--help" },
       true,
     );
+  });
+  await t.test("工作树列表、外部 Agent 和目录隔离", async () => {
+    const linked = path.join(dir, "linked repo");
+    git("worktree", "add", "--quiet", "--detach", linked);
+    git("worktree", "lock", "--reason", "private reason", linked);
+    const { worktrees } = await call("git_worktree_list", pid);
+    const head = git("rev-parse", "HEAD").trim();
+    assert.deepEqual(worktrees, [
+      {
+        path: root,
+        head,
+        branch: "dev",
+        main: true,
+        detached: false,
+        bare: false,
+        locked: false,
+        prunable: false,
+      },
+      {
+        path: linked,
+        head,
+        branch: null,
+        main: false,
+        detached: true,
+        bare: false,
+        locked: true,
+        prunable: false,
+      },
+    ]);
+    const outside = root + "-other";
+    fs.mkdirSync(outside);
+    const link = path.join(root, "linked");
+    fs.symlinkSync(outside, link, "dir");
+    const denied = path.join(linked, "node_modules");
+    fs.mkdirSync(denied);
+    const external = (cwd: string) =>
+      adapter.spawn(cwd, { provider: "mock", prompt: "external" });
+    const agentId = await external(linked);
+    for (const cwd of [
+      outside,
+      link,
+      denied,
+      store.dir,
+      path.join(root, ".git"),
+      root + "/../repo",
+    ]) {
+      const id = await external(cwd);
+      await call("paseo_get_agent_status", { agentId: id }, true);
+      await call("paseo_wait_agent", { agentId: id }, true);
+    }
+    const agents = await call("paseo_list_agents", {});
+    assert.equal(agents.length, 1);
+    assert.deepEqual(agents[0], {
+      ...pid,
+      agentId,
+      cwd: linked,
+      provider: "mock",
+      model: "echo",
+      modeId: null,
+      managedByGateway: false,
+      status: agents[0].status,
+    });
+    const workspaces = await call("paseo_list_workspaces", pid);
+    assert.equal(workspaces.length, 1);
+    assert.equal(workspaces[0].cwd, linked);
+    assert.equal(
+      (await call("paseo_get_agent_status", { agentId })).managedByGateway,
+      false,
+    );
+    const result = await call("paseo_wait_agent", { agentId });
+    assert.equal(result.output, "Mock: external");
+    assert.equal(result.managedByGateway, false);
+    await call("paseo_send_prompt", { agentId, prompt: "next" }, true);
+    const initial = store.config;
+    store.save(
+      store.validate({
+        ...initial,
+        projects: [
+          ...initial.projects,
+          {
+            id: "separate",
+            name: "separate",
+            rootPath: linked,
+            permissions: {},
+          },
+        ],
+      }),
+    );
+    assert.equal((await call("git_worktree_list", pid)).worktrees.length, 1);
+    assert.deepEqual(await call("paseo_list_agents", pid), []);
+    assert.deepEqual(await call("paseo_list_workspaces", {}), []);
+    await call("paseo_get_agent_status", { agentId }, true);
+    store.save(
+      store.validate({
+        ...initial,
+        projects: [{ ...initial.projects[0], permissions: {} }],
+      }),
+    );
+    try {
+      await call("git_worktree_list", pid, true);
+      await call("git_worktree_list", {}, true);
+      for (const name of ["paseo_list_workspaces", "paseo_list_agents"]) {
+        await call(name, pid, true);
+        await call(name, { projectId: "unknown" }, true);
+        assert.deepEqual(await call(name, {}), []);
+      }
+      await call("paseo_get_agent_status", { agentId }, true);
+    } finally {
+      store.save(initial);
+    }
   });
   await t.test("Agent 所有权、并发、等待、模式白名单与追加任务", async () => {
     const providers = await call("paseo_list_providers", {});
@@ -308,7 +429,10 @@ test("默认模式按 Provider 匹配、项目覆盖、请求优先，未授权�
   const bridge = new Bridge(new Sandbox(() => store.config, store.dir), {
     list: async () => [],
     send: async () => {},
-    status: async () => ({ status: "completed", output: "" }),
+    describe: async () => null,
+    listAgents: async () => [],
+    listWorkspaces: async () => [],
+    output: async () => "",
     spawn: async (_root, task, beforeCreate) => {
       if (changeDuringSpawn) configure(["auto"]);
       beforeCreate?.();
@@ -332,6 +456,160 @@ test("默认模式按 Provider 匹配、项目覆盖、请求优先，未授权�
   assert.throws(() => configure(["codex/auto", "codex/auto-review"]));
   assert.throws(() => configure(["auto", "auto-review"]));
   assert.throws(() => configure(["codex/"]));
+});
+
+test("宿主分页、重启恢复、并发复核与历史 Agent 只读降级", async (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "repo");
+  const other = path.join(dir, "other");
+  fs.mkdirSync(root);
+  fs.mkdirSync(other);
+  const store = new Store(path.join(dir, "private"));
+  const project = {
+    id: "test",
+    name: "test",
+    rootPath: root,
+    permissions: { allowAgentOrchestration: true },
+    allowedModes: ["review"],
+  };
+  store.save(
+    store.validate({ server: {}, projects: [project], maxConcurrentAgents: 1 }),
+  );
+  const agent = {
+    id: "a",
+    cwd: root,
+    provider: "mock",
+    model: "echo",
+    currentModeId: "review",
+    status: "running",
+    pendingPermissions: [],
+    title: "private prompt",
+  };
+  const workspace = {
+    id: "w",
+    workspaceDirectory: root,
+    projectRootPath: root,
+    workspaceKind: "directory",
+    status: "done",
+    metadata: { other },
+  };
+  const page = <T>(cursor: string | undefined, first: T, last: T) => ({
+    entries: [cursor ? last : first],
+    pageInfo: { hasMore: !cursor, nextCursor: cursor ? null : "next" },
+  });
+  let reads = 0,
+    sends = 0;
+  const api = {
+    providers: {
+      listAvailable: async () => ({
+        providers: [{ provider: "mock", available: true }],
+      }),
+      listModels: async () => ({ models: [{ id: "echo" }] }),
+      listModes: async () => ({ modes: [{ id: "review" }] }),
+    },
+    workspaces: {
+      list: async ({ page: p }: { page: { cursor?: string } }) =>
+        page(p.cursor, { ...workspace, projectRootPath: other }, workspace),
+    },
+    agents: {
+      create: async () => ({ id: agent.id }),
+      list: async ({ page: p }: { page: { cursor?: string } }) =>
+        page(p.cursor, { agent: { ...agent, id: "b", cwd: other } }, { agent }),
+      ref: (id: string) => ({
+        refresh: async () => ({
+          agent: id === "a" ? agent : { ...agent, id, cwd: other },
+        }),
+        send: async () => {
+          sends++;
+        },
+        timeline: {
+          refetch: async () => {
+            reads++;
+            return {
+              entries: [
+                { item: { type: "assistant_message", text: "result" } },
+              ],
+            };
+          },
+        },
+      }),
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+  const restart = () =>
+    new Bridge(
+      new Sandbox(() => store.config, store.dir),
+      new PaseoAdapter(() => api),
+    );
+  const task = {
+    provider: "mock",
+    model: "echo",
+    modeId: "review",
+    prompt: "private prompt",
+  };
+  const { agentId } = await restart().spawn("test", task);
+  const file = path.join(store.dir, "agents.json");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(file, "utf8").includes(task.prompt));
+  const bridge = restart();
+  assert.equal(bridge.projectOf(agentId), "test");
+  assert.deepEqual(await bridge.listWorkspaces(), [
+    {
+      workspaceId: "w",
+      projectId: "test",
+      cwd: root,
+      kind: "directory",
+      status: "done",
+    },
+  ]);
+  assert.deepEqual(await bridge.listAgents("test"), [
+    {
+      agentId,
+      projectId: "test",
+      cwd: root,
+      provider: "mock",
+      model: "echo",
+      modeId: "review",
+      status: "running",
+      managedByGateway: true,
+    },
+  ]);
+  await assert.rejects(bridge.status("b"), /未授权/);
+  assert.equal(reads, 0);
+  await assert.rejects(bridge.spawn("test", task), /并发已满/);
+  assert.equal((await bridge.status(agentId)).managedByGateway, true);
+  await bridge.send(agentId, "next");
+  agent.status = "idle";
+  const signal = new AbortController().signal;
+  assert.deepEqual(await bridge.wait(agentId, 1000, signal), {
+    output: "result",
+    status: "idle",
+    managedByGateway: true,
+    timedOut: false,
+  });
+  agent.cwd = other;
+  await assert.rejects(bridge.send(agentId, "next"), /未授权/);
+  await assert.rejects(bridge.status(agentId), /未授权/);
+  agent.cwd = root;
+  store.config.projects[0].allowedModes = [];
+  await assert.rejects(bridge.send(agentId, "next"), /未授权/);
+  await assert.rejects(bridge.status(agentId), /未授权/);
+  assert.deepEqual(await bridge.listAgents(), []);
+  for (const data of [
+    "{",
+    JSON.stringify([[agentId, { projectId: "test" }]]),
+  ]) {
+    fs.writeFileSync(file, data, "utf8");
+    const legacy = restart();
+    assert.equal((await legacy.status(agentId)).managedByGateway, false);
+    assert.equal(
+      (await legacy.wait(agentId, 1000, signal)).managedByGateway,
+      false,
+    );
+    assert.equal((await legacy.listAgents())[0].managedByGateway, false);
+    await assert.rejects(legacy.send(agentId, "next"), /非本网关创建/);
+  }
+  assert.equal(sends, 1);
 });
 
 test("迁移旧配置，不再生成本地认证信息", (t) => {

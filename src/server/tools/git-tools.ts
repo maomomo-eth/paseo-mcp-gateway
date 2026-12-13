@@ -82,6 +82,44 @@ export function gitTools(add: Register, box: Sandbox) {
     return { git, relative, visible };
   }
 
+  add(
+    "git_worktree_list",
+    "列出 Git 工作树及分支状态",
+    base,
+    async ({ projectId }) => {
+      const { git } = repository(projectId, "gitRead");
+      const root = box.project(projectId, "gitRead").rootPath;
+      const output = await git("worktree", "list", "--porcelain", "-z");
+      if (box.validatePath(projectId, ".", "gitRead") !== root)
+        throw new Denied("项目已改变");
+      // -z 保留路径中的空格和换行；锁定与清理原因可能包含私人信息。
+      const visible = box.worktreeFilter(projectId);
+      const worktrees = output
+        .split("\0\0")
+        .filter(Boolean)
+        .map((record, i) => {
+          const fields = new Map(
+            record.split("\0").map((line) => {
+              const n = line.indexOf(" ");
+              return n < 0 ? [line, ""] : [line.slice(0, n), line.slice(n + 1)];
+            }),
+          );
+          return {
+            path: fields.get("worktree") ?? "",
+            head: fields.get("HEAD") ?? null,
+            branch: fields.get("branch")?.replace(/^refs\/heads\//, "") ?? null,
+            main: i === 0,
+            detached: fields.has("detached"),
+            bare: fields.has("bare"),
+            locked: fields.has("locked"),
+            prunable: fields.has("prunable"),
+          };
+        })
+        .filter((w) => visible(w.path, w.prunable));
+      return { worktrees };
+    },
+  );
+
   add("git_status", "查看当前分支和文件状态", base, async (a) => {
     const { git, visible } = repository(a.projectId, "gitRead");
     const lines = names(

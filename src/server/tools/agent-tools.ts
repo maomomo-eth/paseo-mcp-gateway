@@ -9,6 +9,13 @@ export function agentTools(add: Register, bridge: Bridge) {
   add("paseo_list_providers", "列出可用 Provider、模型与模式", {}, () =>
     bridge.list(),
   );
+  const filter = { projectId: idSchema.optional() };
+  add("paseo_list_workspaces", "列出授权项目的 Paseo 工作区", filter, (a) =>
+    bridge.listWorkspaces(a.projectId),
+  );
+  add("paseo_list_agents", "列出授权项目的 Agent 及网关管理状态", filter, (a) =>
+    bridge.listAgents(a.projectId),
+  );
   add(
     "paseo_spawn_agent",
     "在授权项目中启动 Agent。未指定模式时省略 modeId，由网关应用默认模式。",
@@ -27,7 +34,7 @@ export function agentTools(add: Register, bridge: Bridge) {
   );
   add(
     "paseo_send_prompt",
-    "追加指令，当前任务不中断",
+    "仅向本网关管理的 Agent 追加指令，当前任务不中断",
     { agentId, prompt },
     (a) => bridge.send(a.agentId, a.prompt),
   );

@@ -121,10 +121,10 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 | `fsRead` | `fs_list_dir`、`fs_read_file`、`fs_search`，支持行范围、简单通配符及 RE2 正则 |
 | `fsWrite` | `fs_write_file` 新建或覆盖，`fs_edit_file` 只替换唯一匹配 |
 | `fsDelete` | `fs_delete_file` 先备份至 `.trash/<时间戳>/<项目 ID>/`，`fs_move_file` 还需要写权限 |
-| `gitRead` | `git_status`、`git_diff`、`git_log`、`git_branch` 列表 |
+| `gitRead` | `git_status`、`git_diff`、`git_log`、`git_worktree_list`、`git_branch` 列表 |
 | `gitWrite` | `git_branch` 创建或切换、`git_add`、`git_commit`，未指定文件时提交允许的已跟踪变更 |
 | `gitPush` | `git_push` 仅推送到已有远端的同名分支，不提供强推或重置工具 |
-| `allowAgentOrchestration` | `paseo_spawn_agent`、`paseo_send_prompt`、`paseo_get_agent_status`、`paseo_wait_agent` |
+| `allowAgentOrchestration` | `paseo_list_workspaces`、`paseo_list_agents`、`paseo_spawn_agent`、`paseo_send_prompt`、`paseo_get_agent_status`、`paseo_wait_agent` |
 
 在“全局配置”中设置所有项目的默认规则（`globalRules`）。文本框均支持每行一项或用中英文逗号分隔。项目的 Provider、允许的 Agent 模式和默认 Agent 模式分别继承全局配置，填写后仅替换对应的列表，清空后恢复继承。
 
@@ -133,7 +133,11 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 - 默认 Agent 模式（`defaultModes`）仅在创建请求省略 `modeId` 时生效。优先匹配 `provider/modeId`，其次使用不带前缀的通用模式，均未匹配时沿用宿主策略。每个 Provider 和通用模式各限一项。例如，把 `codex/auto-review` 同时填入白名单和默认模式，网页未指定模式时就会使用该模式。自动审查不能保证所有操作都无需人工确认。
 - 拒绝规则（`denyGlobs`）始终叠加内置、全局和项目规则，命中任意一条即拒绝访问。
 
-并发默认上限为 3，等待默认超时为 30 秒。仅可操作本次启动后网关创建的任务，重启会丢失任务映射，不会自动终止已有任务。创建工作树还需要 Git 写权限。
+`git_worktree_list` 必须指定 `projectId`，返回 Git 登记的工作树、分支和状态。创建工作树还需要 Git 写权限。`paseo_list_workspaces` 和 `paseo_list_agents` 可按 `projectId` 筛选，省略时只显示允许编排的项目。网关根据真实目录核验归属，包括与主仓库相互登记的工作树。工作树不会因此获得文件读写权限。
+
+开启编排后，客户端也能查询项目中已有 Agent 的状态、最新输出并等待轮次结束。列表、状态和等待结果中的 `managedByGateway` 表示网关是否保有创建记录。只有记录有效且通过当前项目权限复核的 Agent 才能用 `paseo_send_prompt` 追加指令。
+
+网关在数据目录的 `agents.json` 中保存最多 2000 条归属记录，不保存提示词和输出。达到上限后优先移除最早的非活跃记录。升级前丢失的记录、已移除的记录或损坏的文件不会恢复写权限。重启后首次创建或追加指令时，网关会重新统计仍在运行或等待授权的受管任务。并发默认上限为 3，等待默认超时为 30 秒。
 
 ## 管理与审计
 

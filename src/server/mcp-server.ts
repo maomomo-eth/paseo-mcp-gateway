@@ -49,7 +49,10 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       "git_diff",
       "git_log",
       "git_status",
+      "git_worktree_list",
       "paseo_list_providers",
+      "paseo_list_workspaces",
+      "paseo_list_agents",
       "paseo_get_agent_status",
       "paseo_wait_agent",
     ].includes(name);
@@ -59,7 +62,16 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       inputSchema,
       annotations: { readOnlyHint, destructiveHint: !readOnlyHint },
     });
-    actions.set(name, (input, signal) => fn(schema.parse(input), signal));
+    actions.set(name, (input, signal) => {
+      const args = schema.safeParse(input);
+      if (!args.success) {
+        const field = args.error.issues[0]?.path.join(".");
+        throw new Denied(
+          field ? "参数无效：" + field : "参数无效或包含未知字段",
+        );
+      }
+      return fn(args.data, signal);
+    });
   };
   fsTools(add, box);
   gitTools(add, box);
