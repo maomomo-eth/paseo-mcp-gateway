@@ -32,9 +32,11 @@ import {
   type RelaySettings,
   type Permission,
   type Project,
+  type Rules,
 } from "../shared/types";
 import { GeminiActions } from "./GeminiActions";
 import { serializeBackup } from "./backup";
+import { clearStaleRelayPasswords } from "./relay-draft";
 import { copyToClipboard, downloadBackup } from "./web";
 
 function Section({
@@ -115,11 +117,88 @@ const names: Record<Permission, string> = {
   gitPush: "推送到远端",
   allowAgentOrchestration: "调度 Paseo Agent",
 };
-const split = (value: string) =>
-  value
-    .split(/[,，\n]/)
-    .map((x) => x.trim())
-    .filter(Boolean);
+
+function RuleFields({
+  theme,
+  rules,
+  defaults,
+  update,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  rules: Rules;
+  defaults?: Rules;
+  update: (delta: Partial<Rules>) => void;
+}) {
+  const c = theme.colors;
+  const fontSize = theme.fontSize?.base ?? 14;
+  const lineHeight = fontSize + 6;
+  const field = (key: keyof Rules, label: string, placeholder: string) => (
+    <View style={{ gap: 6 }}>
+      <Text style={{ fontSize, color: c.foreground }}>{label}</Text>
+      <TextInput
+        accessibilityLabel={label}
+        multiline
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        textAlignVertical="top"
+        defaultValue={rules[key].join("\n")}
+        placeholder={placeholder}
+        placeholderTextColor={c.foregroundMuted}
+        onChangeText={(text) =>
+          update({
+            [key]: text
+              .split(/[,，\r\n]/)
+              .map((s) => s.trim())
+              .filter(Boolean),
+          })
+        }
+        style={{
+          width: "100%",
+          height: lineHeight * (key === "denyGlobs" ? 5 : 3) + 22,
+          padding: 10,
+          fontSize,
+          lineHeight,
+          color: c.foreground,
+          backgroundColor: c.surface2,
+          borderWidth: 1,
+          borderColor: c.border,
+          borderRadius: 6,
+        }}
+      />
+    </View>
+  );
+  return (
+    <View style={{ gap: 14, paddingVertical: 8 }}>
+      {field(
+        "allowedProviders",
+        "Provider 或 Provider/模型",
+        defaults
+          ? "继承全局：" + (defaults.allowedProviders.join("，") || "允许全部")
+          : "留空允许全部",
+      )}
+      {field(
+        "allowedModes",
+        "允许的 Agent 模式（modeId 或 Provider/modeId）",
+        defaults
+          ? "继承全局：" + (defaults.allowedModes.join("，") || "禁止覆盖模式")
+          : "留空禁止覆盖模式，例如 codex/auto-review",
+      )}
+      {field(
+        "defaultModes",
+        "默认 Agent 模式（请求未指定时使用）",
+        defaults
+          ? "继承全局：" + (defaults.defaultModes.join("，") || "沿用宿主模式")
+          : "例如 codex/auto-review，每个 Provider 一项，需在允许列表内",
+      )}
+      {field(
+        "denyGlobs",
+        defaults ? "项目追加拒绝规则" : "拒绝规则",
+        defaults ? "与全局和内置规则叠加" : "适用于所有项目，内置规则始终生效",
+      )}
+    </View>
+  );
+}
 
 export function SettingsPanel(props: PluginSurfaceProps) {
   return <HostSettings key={props.host.id} {...props} />;
@@ -234,6 +313,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const passwords = useRef<RelayPasswords>({});
   const [open, setOpen] = useState("");
   const [expanded, setExpanded] = useState({
+    globalRules: false,
     projects: true,
     gateway: false,
     gost: false,
@@ -248,6 +328,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const [picking, setPicking] = useState(false);
   const [notice, setNotice] = useState("");
   const [epoch, setEpoch] = useState(0);
+  const [secretEpoch, setSecretEpoch] = useState({ relay: 0, socks: 0 });
   const [hover, setHover] = useState("");
   const current = useQuery({
     queryKey: ["gateway", host.id, "config"],
@@ -270,11 +351,11 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
       ),
     gcTime: 0,
     onSuccess: async (result) => {
+      await current.refetch();
       setDraft(undefined);
       passwords.current = {};
       setEpoch((x) => x + 1);
       setNotice(result.error ?? "已更新");
-      await current.refetch();
     },
     onError: () => setNotice("更新失败，请检查地址、端口、密码与目录权限"),
   });
@@ -343,8 +424,17 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const server = (update: Partial<Config["server"]>) =>
     edit({ server: { ...cfg.server, ...update } });
   const r = cfg.relay;
-  const profile = (update: Partial<RelaySettings>) =>
-    edit({ relay: { ...r, ...update } });
+  const profile = (update: Partial<RelaySettings>) => {
+    const next = { ...r, ...update };
+    const cleared = clearStaleRelayPasswords(r, next, passwords.current);
+    if (cleared.clearRelay || cleared.clearSocks) {
+      setSecretEpoch((prev) => ({
+        relay: prev.relay + (cleared.clearRelay ? 1 : 0),
+        socks: prev.socks + (cleared.clearSocks ? 1 : 0),
+      }));
+    }
+    edit({ relay: next });
+  };
   const socks = (update: Partial<RelaySettings["socks"]>) =>
     profile({ socks: { ...r.socks, ...update } });
   const password = (key: keyof RelayPasswords, value: string) => {
@@ -390,7 +480,12 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     }
     const result = configSchema.safeParse(cfg);
     if (!result.success) {
-      setNotice("请检查：" + result.error.issues[0].path.join("."));
+      const issue = result.error.issues[0];
+      setNotice(
+        issue.path.includes("defaultModes")
+          ? "默认 Agent 模式：" + issue.message
+          : "请检查：" + issue.path.join("."),
+      );
       return;
     }
     change.mutate({ action: "save", config: result.data });
@@ -480,6 +575,22 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
         key={epoch}
       >
         <Section
+          {...section("globalRules")}
+          title="全局配置"
+          summary="Provider、Agent 模式与拒绝规则"
+        >
+          <Text style={muted}>
+            每行一项，也可用逗号分隔。项目可单独覆盖 Provider 和 Agent 模式，拒绝规则始终叠加。
+          </Text>
+          <RuleFields
+            theme={theme}
+            rules={cfg.globalRules}
+            update={(delta) =>
+              edit({ globalRules: { ...cfg.globalRules, ...delta } })
+            }
+          />
+        </Section>
+        <Section
           {...section("projects")}
           title={"授权项目 · " + cfg.projects.length}
           trailing={action("Plus", "添加项目", () => setPicking(true), true)}
@@ -554,19 +665,11 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                         }
                       />
                     ))}
-                    <SettingsInput
-                      label="Provider 或 Provider/模型"
-                      placeholder="留空允许全部，逗号分隔"
-                      initialValue={p.allowedProviders.join(", ")}
-                      onChangeText={(s) =>
-                        update({ allowedProviders: split(s) })
-                      }
-                    />
-                    <SettingsInput
-                      label="拒绝规则"
-                      placeholder="逗号分隔，内置规则始终生效"
-                      initialValue={p.denyGlobs.join(", ")}
-                      onChangeText={(s) => update({ denyGlobs: split(s) })}
+                    <RuleFields
+                      theme={theme}
+                      rules={p}
+                      defaults={cfg.globalRules}
+                      update={update}
                     />
                   </>
                 )}
@@ -649,6 +752,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                 onChangeText={(username) => profile({ username })}
               />
               <SettingsInput
+                key={"relay-pw-" + secretEpoch.relay}
                 label="Relay 密码"
                 initialValue={passwords.current.relay}
                 secureTextEntry
@@ -684,10 +788,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
               <SettingsSwitch
                 label="SOCKS5 前置代理"
                 value={r.socks.enabled}
-                onValueChange={(enabled) => {
-                  delete passwords.current.socks;
-                  socks({ enabled });
-                }}
+                onValueChange={(enabled) => socks({ enabled })}
               />
               {r.socks.enabled && (
                 <>
@@ -708,6 +809,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                     onChangeText={(username) => socks({ username })}
                   />
                   <SettingsInput
+                    key={"socks-pw-" + secretEpoch.socks}
                     label="SOCKS5 密码"
                     initialValue={passwords.current.socks}
                     secureTextEntry

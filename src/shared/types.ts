@@ -21,12 +21,36 @@ export const permissionsSchema = z.strictObject({
 export type Permission = keyof z.infer<typeof permissionsSchema>;
 export const idSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
 const list = z.array(z.string().trim().min(1).max(256)).max(64);
-export const projectSchema = z.strictObject({
+const defaultModes = z
+  .array(
+    z
+      .string()
+      .trim()
+      .regex(
+        /^(?:[a-zA-Z0-9_.-]{1,100}\/)?[a-zA-Z0-9_.:-]{1,100}$/,
+        "请填写 modeId 或 Provider/modeId",
+      ),
+  )
+  .max(64)
+  .refine(
+    (values) => {
+      const providers = values.map((s) => (s.includes("/") ? s.split("/")[0] : ""));
+      return new Set(providers).size === values.length;
+    },
+    "每个 Provider 和通用默认模式只能各填一项",
+  );
+const rulesSchema = z.strictObject({
+  allowedProviders: list.default([]),
+  allowedModes: list.default([]),
+  defaultModes: defaultModes.default([]),
+  denyGlobs: list.default([]),
+});
+export type Rules = z.infer<typeof rulesSchema>;
+export const projectSchema = rulesSchema.extend({
   id: idSchema,
   name: z.string().trim().min(1).max(120),
   rootPath: z.string().min(1).max(4096),
   permissions: permissionsSchema,
-  allowedProviders: list.default([]),
   denyGlobs: list.default(defaultDeny),
 });
 const relayHost = z
@@ -74,6 +98,7 @@ export const configSchema = z.strictObject({
     gostRemotePort: z.int().min(1024).max(65535).default(16769),
   }),
   relay: relaySchema.prefault({}),
+  globalRules: rulesSchema.prefault({}),
   projects: z.array(projectSchema).max(100).default([]),
   maxConcurrentAgents: z.number().int().min(1).max(20).default(3),
 });

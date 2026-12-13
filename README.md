@@ -126,7 +126,14 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 | `gitPush` | `git_push` 仅推送到已有远端的同名分支，不提供强推或重置工具 |
 | `allowAgentOrchestration` | `paseo_spawn_agent`、`paseo_send_prompt`、`paseo_get_agent_status`、`paseo_wait_agent` |
 
-允许列表填写 Provider 名或 `provider/model`，逗号分隔，留空允许全部。限制具体模型时必须显式传入模型。并发默认上限为 3，等待默认超时为 30 秒。仅可操作本次启动后网关创建的任务，重启会丢失任务映射，不会自动终止已有任务。创建工作树还需要 Git 写权限。
+在“全局配置”中设置所有项目的默认规则（`globalRules`）。文本框均支持每行一项或用中英文逗号分隔。项目的 Provider、允许的 Agent 模式和默认 Agent 模式分别继承全局配置，填写后仅替换对应的列表，清空后恢复继承。
+
+- Provider 列表填写 Provider 名或 `provider/model`。两级都留空时允许全部。限制具体模型时必须显式传入模型。
+- Agent 模式白名单（`allowedModes`）填写 `modeId` 或 `provider/modeId`，例如 `codex/auto-review`。显式指定的模式与网关默认模式都必须在有效白名单内，否则拒绝创建。仅填写白名单不会自动选择模式。
+- 默认 Agent 模式（`defaultModes`）仅在创建请求省略 `modeId` 时生效。优先匹配 `provider/modeId`，其次使用不带前缀的通用模式，均未匹配时沿用宿主策略。每个 Provider 和通用模式各限一项。例如，把 `codex/auto-review` 同时填入白名单和默认模式，网页未指定模式时就会使用该模式。自动审查不能保证所有操作都无需人工确认。
+- 拒绝规则（`denyGlobs`）始终叠加内置、全局和项目规则，命中任意一条即拒绝访问。
+
+并发默认上限为 3，等待默认超时为 30 秒。仅可操作本次启动后网关创建的任务，重启会丢失任务映射，不会自动终止已有任务。创建工作树还需要 Git 写权限。
 
 ## 管理与审计
 

@@ -124,6 +124,7 @@ export class Gateway {
   private oauth?: GeminiOAuth;
   private makeServer: ReturnType<typeof catalog>;
   private pending = Promise.resolve();
+  private stopped = false;
   private error?: string;
   constructor(
     readonly store: Store,
@@ -183,35 +184,56 @@ export class Gateway {
   private syncRelay({ server }: Config) {
     return this.relay.sync(server.proxyPort, this.store.relayPayload());
   }
-  async start() {
-    const { server } = this.store.config;
-    if (!server.enabled || (!server.publicOrigin && !server.gostRelay)) return;
-    try {
-      const { oauth, app } = this.prepare(server.publicOrigin);
-      this.proxy = await this.listen(server.proxyPort);
-      oauth?.restoreClient();
-      this.oauth = oauth;
-      this.publicApp = app;
-      if (server.gostRelay) await this.syncRelay(this.store.config);
-    } catch {
-      this.error = "监听失败，请检查端口是否被占用";
-    }
+  private enqueue<T>(fn: () => Promise<T>) {
+    const job = this.pending.then(fn);
+    this.pending = job.then(
+      () => {},
+      () => {},
+    );
+    return job;
+  }
+  start() {
+    return this.enqueue(async () => {
+      if (this.stopped) return;
+      const { server } = this.store.config;
+      if (!server.enabled || (!server.publicOrigin && !server.gostRelay))
+        return;
+      try {
+        const { oauth, app } = this.prepare(server.publicOrigin);
+        const proxy = await this.listen(server.proxyPort);
+        if (this.stopped) {
+          this.close(proxy);
+          return;
+        }
+        oauth?.restoreClient();
+        this.proxy = proxy;
+        this.oauth = oauth;
+        this.publicApp = app;
+        if (server.gostRelay) await this.syncRelay(this.store.config);
+        if (this.stopped) await this.relay.stop();
+      } catch {
+        this.error = "监听失败，请检查端口是否被占用";
+      }
+    });
   }
   private close(http: ReturnType<typeof createServer>) {
     http.close();
     http.closeAllConnections();
   }
-  async stop() {
-    await this.pending;
-    await this.relay.stop();
-    if (this.proxy) this.close(this.proxy);
-    this.oauth?.clearPending();
-    this.proxy = undefined;
-    this.oauth = undefined;
-    this.publicApp = undefined;
+  stop() {
+    this.stopped = true;
+    return this.enqueue(async () => {
+      await this.relay.stop();
+      if (this.proxy) this.close(this.proxy);
+      this.oauth?.clearPending();
+      this.proxy = undefined;
+      this.oauth = undefined;
+      this.publicApp = undefined;
+    });
   }
   update(input: unknown, passwords?: RelayPasswords) {
-    const job = this.pending.then(async () => {
+    return this.enqueue(async () => {
+      if (this.stopped) throw new Denied("网关已停止");
       const old = this.store.config;
       const next = this.store.validate(input);
       const prev = this.proxy;
@@ -229,6 +251,7 @@ export class Gateway {
             prev?.listening && old.server.proxyPort === next.server.proxyPort
               ? prev
               : await this.listen(next.server.proxyPort);
+        if (this.stopped) throw new Denied("网关已停止");
         this.store.save(next, passwords);
       } catch (e) {
         if (proxy && proxy !== prev) this.close(proxy);
@@ -239,20 +262,22 @@ export class Gateway {
         prev?.closeAllConnections();
         prepared.oauth?.restoreClient();
       }
-      if (prev !== proxy || !next.server.gostRelay) await this.relay.stop();
-      if (prev && prev !== proxy) this.close(prev);
       this.proxy = proxy;
       this.oauth = prepared.oauth;
       this.publicApp = prepared.app;
+      if (prev !== proxy || !next.server.gostRelay) await this.relay.stop();
+      if (prev && prev !== proxy) this.close(prev);
+      if (this.stopped) {
+        if (this.proxy) this.close(this.proxy);
+        this.proxy = undefined;
+        this.oauth = undefined;
+        this.publicApp = undefined;
+        throw new Denied("网关已停止");
+      }
       if (proxy && next.server.gostRelay) await this.syncRelay(next);
       this.error = undefined;
       return this.state();
     });
-    this.pending = job.then(
-      () => {},
-      () => {},
-    );
-    return job;
   }
   private async serve(
     req: IncomingMessage,

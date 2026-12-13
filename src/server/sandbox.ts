@@ -1,7 +1,13 @@
 import * as fs from "node:fs";
 import path from "node:path";
 import picomatch from "picomatch";
-import { defaultDeny, type Config, type Permission } from "../shared/types";
+import {
+  defaultDeny,
+  type Config,
+  type Permission,
+  type Project,
+  type Rules,
+} from "../shared/types";
 
 export class Denied extends Error {}
 export function inside(root: string, target: string) {
@@ -23,6 +29,18 @@ export function existing(file: string) {
   return fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
+export function effectiveProject(p: Project, global: Rules): Project {
+  return {
+    ...p,
+    allowedProviders: p.allowedProviders.length
+      ? p.allowedProviders
+      : global.allowedProviders,
+    allowedModes: p.allowedModes.length ? p.allowedModes : global.allowedModes,
+    defaultModes: p.defaultModes.length ? p.defaultModes : global.defaultModes,
+    denyGlobs: [...global.denyGlobs, ...p.denyGlobs],
+  };
+}
+
 export class Sandbox {
   constructor(
     readonly config: () => Config,
@@ -30,10 +48,11 @@ export class Sandbox {
   ) {}
 
   project(id: string, permission: Permission) {
-    const p = this.config().projects.find((item) => item.id === id);
+    const { projects, globalRules } = this.config();
+    const p = projects.find((item) => item.id === id);
     if (!p) throw new Denied("项目不存在");
     if (!p.permissions[permission]) throw new Denied("未授权：" + permission);
-    return p;
+    return effectiveProject(p, globalRules);
   }
 
   validatePath(projectId: string, input: string, permission: Permission) {

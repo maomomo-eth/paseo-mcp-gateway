@@ -17,27 +17,45 @@ import {
 import { Denied, inside, matches } from "./sandbox";
 
 // 与公开配置分开校验。只保存已配对的客户端，不保留注册请求、配对码或授权码。
+export const authMethodSchema = z.enum(["none", "client_secret_post"]);
+export const clientSecretSchema = z.string().min(1).max(256);
 const sessionSchema = z.strictObject({
   origin: z.string(),
   port: z.int(),
-  client: z.strictObject({
-    client_id: z.uuid(),
-    client_secret: z
-      .string()
-      .regex(/^[0-9a-f]{64}$/)
-      .optional(),
-    client_secret_expires_at: z.int().optional(),
-    redirect_uris: z
-      .array(
-        z
-          .string()
-          .regex(
-            /^https:\/\/oauth-redirect\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/,
-          ),
-      )
-      .min(1)
-      .max(8),
-  }),
+  client: z
+    .strictObject({
+      client_id: z.uuid(),
+      client_secret: clientSecretSchema.optional(),
+      client_secret_expires_at: z.int().optional(),
+      token_endpoint_auth_method: authMethodSchema.optional(),
+      redirect_uris: z
+        .array(
+          z
+            .string()
+            .regex(
+              /^https:\/\/oauth-redirect\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/,
+            ),
+        )
+        .min(1)
+        .max(8),
+    })
+    .superRefine((c, ctx) => {
+      const method = c.token_endpoint_auth_method;
+      if (method === "client_secret_post" && !c.client_secret) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["client_secret"],
+          message: "需要客户端密钥",
+        });
+      }
+      if (method === "none" && c.client_secret) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["client_secret"],
+          message: "公开客户端不应包含密钥",
+        });
+      }
+    }),
   accessHash: z.hash("sha256"),
   refreshHash: z.hash("sha256"),
   expiresAt: z.int(),
@@ -46,13 +64,14 @@ const sessionSchema = z.strictObject({
 export type OAuthSession = z.infer<typeof sessionSchema>;
 
 function activeSession(session: OAuthSession | undefined, { server }: Config) {
+  const now = Math.floor(Date.now() / 1000);
   return session &&
     server.enabled &&
     session.origin === server.publicOrigin &&
     session.port === server.proxyPort &&
-    session.refreshUntil > Date.now() / 1000 &&
+    session.refreshUntil > now &&
     (!session.client.client_secret_expires_at ||
-      session.client.client_secret_expires_at > Date.now() / 1000)
+      session.client.client_secret_expires_at > now)
     ? session
     : undefined;
 }
@@ -106,6 +125,7 @@ export class Store {
   validate(input: unknown, resolve = true) {
     const cfg = configSchema.parse(input);
     validateRelay(cfg);
+    matches(cfg.globalRules.denyGlobs);
     if (cfg.server.proxyPort === 6768) throw new Denied("该端口已停用");
     const roots: string[] = [],
       ids = new Set<string>();

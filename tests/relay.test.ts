@@ -10,7 +10,9 @@ import { Store } from "../src/server/config-store";
 import { Gateway } from "../src/server/mcp-server";
 import { MockAdapter } from "../src/server/paseo-bridge";
 import { randomBytes } from "node:crypto";
-import { serializeBackup } from "../src/client/backup";
+import { serializeBackup, triggerBrowserDownload } from "../src/client/backup";
+import { clearStaleRelayPasswords } from "../src/client/relay-draft";
+import { relaySchema } from "../src/shared/types";
 
 test("Relay 独立持久化、密码保留、替换与换址保护", async (t) => {
   const dir = fs.mkdtempSync(path.resolve(".integration-"));
@@ -150,3 +152,121 @@ test(
     assert.equal(gateway.relay.status, "off");
   },
 );
+
+test("密码草稿目标隔离与 Web 备份下载能力检测", () => {
+  const base = relaySchema.parse({});
+  const relaySecret = randomBytes(16).toString("hex");
+  const socksSecret = randomBytes(16).toString("hex");
+  const nextRelaySecret = randomBytes(16).toString("hex");
+  const passwords: { relay?: string; socks?: string } = {
+    relay: relaySecret,
+    socks: socksSecret,
+  };
+  // 修改非目标字段 mux 不应清除密码草稿
+  assert.deepEqual(
+    clearStaleRelayPasswords(base, { ...base, mux: 2 }, passwords),
+    { clearRelay: false, clearSocks: false },
+  );
+  assert.equal(passwords.relay, relaySecret);
+  assert.equal(passwords.socks, socksSecret);
+
+  // 修改 Relay 主机时只清除 relay 密码草稿
+  assert.deepEqual(
+    clearStaleRelayPasswords(
+      base,
+      { ...base, host: "other.example.com" },
+      passwords,
+    ),
+    { clearRelay: true, clearSocks: false },
+  );
+  assert.equal(passwords.relay, undefined);
+  assert.equal(passwords.socks, socksSecret);
+
+  // TCP 模式下修改 SOCKS5 目标，应同时清除 socks 与 relay 密码草稿
+  passwords.relay = nextRelaySecret;
+  const tcpBase = { ...base, transport: "tcp" as const };
+  assert.deepEqual(
+    clearStaleRelayPasswords(
+      tcpBase,
+      { ...tcpBase, socks: { ...tcpBase.socks, host: "127.0.0.2" } },
+      passwords,
+    ),
+    { clearRelay: true, clearSocks: true },
+  );
+  assert.equal(passwords.relay, undefined);
+  assert.equal(passwords.socks, undefined);
+
+  class FakeBlob {
+    constructor(
+      readonly parts: string[],
+      readonly options: { type: string },
+    ) {}
+  }
+
+  // Web 下载能力检测：缺少 download 属性或 revokeObjectURL 时降级返回 false
+  assert.equal(
+    triggerBrowserDownload("{}", {
+      Blob: FakeBlob,
+      URL: { createObjectURL: () => "blob:1" },
+      document: {
+        createElement: () => ({ download: "", href: "", click() {} }),
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    triggerBrowserDownload("{}", {
+      Blob: FakeBlob,
+      URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+      document: {
+        createElement: () => ({ href: "", click() {} }),
+      },
+    }),
+    false,
+  );
+
+  // 完整能力下正常挂载、点击、卸载并释放 ObjectURL
+  let appended = false,
+    clicked = false,
+    removed = false,
+    revoked = "";
+  let scheduled: (() => void) | undefined;
+  const ok = triggerBrowserDownload(
+    '{"ok":true}',
+    {
+      Blob: FakeBlob,
+      URL: {
+        createObjectURL: () => "blob:backup-1",
+        revokeObjectURL: (u) => {
+          revoked = u;
+        },
+      },
+      document: {
+        body: {
+          appendChild: () => {
+            appended = true;
+          },
+        },
+        createElement: () => ({
+          download: "",
+          href: "",
+          click() {
+            clicked = true;
+          },
+          remove() {
+            removed = true;
+          },
+        }),
+      },
+    },
+    (fn) => {
+      scheduled = fn;
+    },
+  );
+  assert.equal(ok, true);
+  assert.equal(appended, true);
+  assert.equal(clicked, true);
+  assert.equal(removed, true);
+  scheduled?.();
+  assert.equal(revoked, "blob:backup-1");
+});

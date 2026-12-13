@@ -20,7 +20,12 @@ import {
   mcpAuthRouter,
   getOAuthProtectedResourceMetadataUrl,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
-import { token, type Store } from "./config-store";
+import {
+  authMethodSchema,
+  clientSecretSchema,
+  token,
+  type Store,
+} from "./config-store";
 
 type Grant = {
   clientId: string;
@@ -29,6 +34,8 @@ type Grant = {
 };
 const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
+const sameHash = (a: string | undefined, b: string) =>
+  !!a && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const googleRedirect =
   /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/;
 const now = () => Math.floor(Date.now() / 1000);
@@ -90,6 +97,25 @@ export class GeminiOAuth implements OAuthServerProvider {
       if (!redirects.length)
         throw new InvalidClientMetadataError(
           "Google production redirect URI required",
+        );
+      if (
+        info.token_endpoint_auth_method !== undefined &&
+        !authMethodSchema.safeParse(info.token_endpoint_auth_method).success
+      )
+        throw new InvalidClientMetadataError(
+          "Unsupported token_endpoint_auth_method",
+        );
+      if (
+        info.client_secret !== undefined &&
+        !clientSecretSchema.safeParse(info.client_secret).success
+      )
+        throw new InvalidClientMetadataError("Invalid client_secret");
+      const method = info.token_endpoint_auth_method;
+      if (method === "client_secret_post" && !info.client_secret)
+        throw new InvalidClientMetadataError("Client secret required");
+      if (method === "none" && info.client_secret)
+        throw new InvalidClientMetadataError(
+          "Public client must not have client_secret",
         );
       if (this.clients.size >= 100) {
         const active = this.store.getSession()?.client.client_id;
@@ -166,13 +192,11 @@ export class GeminiOAuth implements OAuthServerProvider {
       res.status(403).send("授权无效或已过期，请从 Gemini 重新连接。");
       return;
     }
+    const authCode = put(this.codes, { ...grant, expiresAt: now() + 60 });
     this.pending.delete(ticket);
     this.pairing = undefined;
     const callback = new URL(grant.params.redirectUri);
-    callback.searchParams.set(
-      "code",
-      put(this.codes, { ...grant, expiresAt: now() + 60 }),
-    );
+    callback.searchParams.set("code", authCode);
     if (grant.params.state)
       callback.searchParams.set("state", grant.params.state);
     // 结束同源表单提交再导航，避免 Chromium 对 Google 后续跳转继续应用 form-action。
@@ -220,9 +244,16 @@ export class GeminiOAuth implements OAuthServerProvider {
     return this.issue(client, now() + 30 * 86400);
   }
   private issue(client: Client, refreshUntil: number) {
+    const t = now();
+    const secretUntil =
+      client.client_secret_expires_at && client.client_secret_expires_at > 0
+        ? client.client_secret_expires_at
+        : Infinity;
+    const limit = Math.min(refreshUntil, secretUntil);
+    if (limit <= t) throw new InvalidGrantError("Invalid refresh token");
     const access = token(),
       refresh = token();
-    const expiresAt = Math.min(now() + 3600, refreshUntil);
+    const expiresAt = Math.min(t + 3600, limit);
     this.store.saveSession({
       origin: this.origin,
       port: this.store.config.server.proxyPort,
@@ -230,6 +261,9 @@ export class GeminiOAuth implements OAuthServerProvider {
         client_id: client.client_id,
         client_secret: client.client_secret,
         client_secret_expires_at: client.client_secret_expires_at,
+        token_endpoint_auth_method: client.token_endpoint_auth_method
+          ? authMethodSchema.parse(client.token_endpoint_auth_method)
+          : undefined,
         redirect_uris: client.redirect_uris,
       },
       accessHash: digest(access),
@@ -241,7 +275,7 @@ export class GeminiOAuth implements OAuthServerProvider {
       access_token: access,
       refresh_token: refresh,
       token_type: "Bearer",
-      expires_in: expiresAt - now(),
+      expires_in: expiresAt - t,
       scope: "mcp",
     };
   }
@@ -256,14 +290,15 @@ export class GeminiOAuth implements OAuthServerProvider {
     if (
       !s ||
       s.client.client_id !== client.client_id ||
-      s.refreshHash !== digest(refresh)
+      !sameHash(s.refreshHash, digest(refresh)) ||
+      s.refreshUntil <= now()
     )
       throw new InvalidGrantError("Invalid refresh token");
     return this.issue(client, s.refreshUntil);
   }
   async verifyAccessToken(access: string) {
     const s = this.store.getSession();
-    if (!s || s.accessHash !== digest(access) || s.expiresAt <= now())
+    if (!s || !sameHash(s.accessHash, digest(access)) || s.expiresAt <= now())
       throw new InvalidTokenError("Invalid token");
     return {
       token: access,
@@ -275,10 +310,11 @@ export class GeminiOAuth implements OAuthServerProvider {
   }
   async revokeToken(client: Client, request: OAuthTokenRevocationRequest) {
     const s = this.store.getSession();
+    const hashed = digest(request.token);
     if (
       s &&
       client.client_id === s.client.client_id &&
-      [s.refreshHash, s.accessHash].includes(digest(request.token))
+      (sameHash(s.refreshHash, hashed) || sameHash(s.accessHash, hashed))
     )
       this.revoke();
   }
@@ -337,7 +373,7 @@ export class GeminiOAuth implements OAuthServerProvider {
       async (req, res, next) => {
         if (
           !req.auth ||
-          digest(req.auth.token) !== this.store.getSession()?.accessHash
+          !sameHash(this.store.getSession()?.accessHash, digest(req.auth.token))
         ) {
           res.sendStatus(401);
           return;

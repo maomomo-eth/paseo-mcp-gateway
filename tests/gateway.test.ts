@@ -9,7 +9,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Gateway } from "../src/server/mcp-server";
 import { Store } from "../src/server/config-store";
-import { MockAdapter } from "../src/server/paseo-bridge";
+import { Bridge, MockAdapter, PaseoAdapter } from "../src/server/paseo-bridge";
+import { Sandbox } from "../src/server/sandbox";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { createServer, request } from "node:http";
 import { oauthClient, host, origin } from "./oauth";
 
@@ -173,9 +175,13 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       true,
     );
   });
-  await t.test("Agent 所有权、并发、等待与追加任务", async () => {
+  await t.test("Agent 所有权、并发、等待、模式白名单与追加任务", async () => {
+    const providers = await call("paseo_list_providers", {});
+    assert.deepEqual(providers[0].modes, ["auto-review", "full-access"]);
     const a = { ...pid, prompt: "private prompt", provider: "mock" };
     await call("paseo_spawn_agent", { ...a, provider: "other" }, true);
+    // allowedModes 留空时默认禁止显式覆盖 modeId，防止越权提权。
+    await call("paseo_spawn_agent", { ...a, modeId: "auto-review" }, true);
     const { agentId } = await call("paseo_spawn_agent", a);
     await call("paseo_spawn_agent", a, true);
     await call("paseo_get_agent_status", { agentId: "unknown" }, true);
@@ -188,6 +194,30 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       (await call("paseo_wait_agent", { agentId })).output,
       "Mock: next",
     );
+    // 仅放行 mock/auto-review 与 mock/nonexistent（用于验证适配器侧模式校验），拒绝 full-access。
+    const withModes = store.validate({
+      ...store.config,
+      projects: store.config.projects.map((p) => ({
+        ...p,
+        allowedModes: ["mock/auto-review", "mock/nonexistent"],
+      })),
+    });
+    store.save(withModes);
+    await call("paseo_spawn_agent", { ...a, modeId: "full-access" }, true);
+    const invalidModeErr = await call(
+      "paseo_spawn_agent",
+      { ...a, modeId: "nonexistent" },
+      true,
+    );
+    assert.match(invalidModeErr, /模式不可用/);
+    const { agentId: reviewed } = await call("paseo_spawn_agent", {
+      ...a,
+      modeId: "auto-review",
+    });
+    assert.equal(
+      (await call("paseo_wait_agent", { agentId: reviewed })).output,
+      "Mock: private prompt",
+    );
   });
   await t.test("审计日志不记录提示词及授权信息", () => {
     const text = JSON.stringify(gateway.audit.recent());
@@ -197,6 +227,111 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
         text.includes("git_push"),
     );
   });
+  await t.test("项目列表与实际授权一致，空白名单按项继承全局规则", async () => {
+    const globalRules = {
+      allowedProviders: ["mock/echo"],
+      allowedModes: ["mock/auto-review"],
+      defaultModes: ["mock/auto-review"],
+      denyGlobs: ["restricted/**"],
+    };
+    const project = {
+      ...store.config.projects[0],
+      allowedProviders: [],
+      allowedModes: [],
+      denyGlobs: ["local/**"],
+    };
+    store.save(
+      store.validate({ ...store.config, globalRules, projects: [project] }),
+    );
+    const [listed] = await call("list_allowed_projects", {});
+    assert.deepEqual(listed.allowedProviders, globalRules.allowedProviders);
+    assert.deepEqual(listed.allowedModes, globalRules.allowedModes);
+    assert.deepEqual(listed.defaultModes, globalRules.defaultModes);
+    assert.ok(!("denyGlobs" in listed));
+    for (const path of ["restricted/x", "local/x", ".env"]) {
+      await call("fs_write_file", { ...pid, path, content: "x" }, true);
+    }
+    const task = {
+      ...pid,
+      provider: "mock",
+      prompt: "test",
+    };
+    await call("paseo_spawn_agent", task, true);
+    const { agentId } = await call("paseo_spawn_agent", {
+      ...task,
+      model: "echo",
+    });
+    await call("paseo_wait_agent", { agentId });
+    store.save(
+      store.validate({
+        ...store.config,
+        projects: [{ ...project, allowedModes: ["mock/other"] }],
+      }),
+    );
+    const [overridden] = await call("list_allowed_projects", {});
+    assert.deepEqual(overridden.allowedProviders, globalRules.allowedProviders);
+    assert.deepEqual(overridden.allowedModes, ["mock/other"]);
+    await call("paseo_spawn_agent", { ...task, model: "echo" }, true);
+    await call("paseo_send_prompt", { agentId, prompt: "next" }, true);
+    assert.deepEqual(new Store(store.dir).config.globalRules, globalRules);
+    assert.throws(() =>
+      store.validate({ server: {}, globalRules: { denyGlobs: ["["] } }),
+    );
+  });
+});
+
+test("默认模式按 Provider 匹配、项目覆盖、请求优先，未授权时拒绝创建", async (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "repo");
+  fs.mkdirSync(root);
+  const store = new Store(path.join(dir, "private"));
+  const configure = (defaultModes: string[]) =>
+    store.save(
+      store.validate({
+        server: {},
+        globalRules: {
+          allowedModes: ["auto", "codex/auto-review"],
+          defaultModes: ["auto", "codex/auto-review"],
+        },
+        projects: [{
+          id: "test",
+          name: "test",
+          rootPath: root,
+          permissions: { allowAgentOrchestration: true },
+          defaultModes,
+        }],
+      }),
+    );
+  const received: (string | undefined)[] = [];
+  let changeDuringSpawn = false;
+  const bridge = new Bridge(new Sandbox(() => store.config, store.dir), {
+    list: async () => [],
+    send: async () => {},
+    status: async () => ({ status: "completed", output: "" }),
+    spawn: async (_root, task, beforeCreate) => {
+      if (changeDuringSpawn) configure(["auto"]);
+      beforeCreate?.();
+      return String(received.push(task.modeId));
+    },
+  });
+  const task = { provider: "codex", prompt: "test" };
+  configure([]);
+  await bridge.spawn("test", task);
+  await bridge.spawn("test", { ...task, provider: "other" });
+  await bridge.spawn("test", { ...task, modeId: "auto" });
+  configure(["codex/auto"]);
+  await bridge.spawn("test", task);
+  await bridge.spawn("test", { ...task, provider: "other" });
+  configure(["codex/unknown"]);
+  await assert.rejects(bridge.spawn("test", task), /未授权使用指定模式/);
+  configure([]);
+  changeDuringSpawn = true;
+  await assert.rejects(bridge.spawn("test", task), /默认 Agent 模式已变更/);
+  assert.deepEqual(received, ["auto-review", "auto", "auto", "auto", undefined]);
+  assert.throws(() => configure(["codex/auto", "codex/auto-review"]));
+  assert.throws(() => configure(["auto", "auto-review"]));
+  assert.throws(() => configure(["codex/"]));
 });
 
 test("迁移旧配置，不再生成本地认证信息", (t) => {
@@ -222,4 +357,87 @@ test("迁移旧配置，不再生成本地认证信息", (t) => {
   for (const key of ["authToken", "port", "host"])
     assert.ok(!(key in saved.server));
   assert.equal(fs.existsSync(path.join(dir, "admin.token")), false);
+});
+
+test("PaseoAdapter 项目级模式查询失败拒绝与异步撤权竞态防护", async (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  const root = path.join(dir, "repo");
+  fs.mkdirSync(root);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(path.join(dir, "private"));
+  const saveModes = (allowedModes: string[]) =>
+    store.save(
+      store.validate({
+        server: store.config.server,
+        projects: [
+          {
+            id: "test",
+            name: "test",
+            rootPath: root,
+            allowedProviders: ["codex"],
+            allowedModes,
+            permissions: { allowAgentOrchestration: true },
+          },
+        ],
+      }),
+    );
+  saveModes(["codex/auto-review"]);
+
+  let failProjectModes = true;
+  let revokeDuringModes = false;
+  let created = 0;
+  const fakePaseo = {
+    providers: {
+      listAvailable: async () => ({
+        providers: [{ provider: "codex", available: true }],
+      }),
+      listModels: async () => ({
+        models: [{ id: "gpt-6.3-astra", isSelectable: true }],
+      }),
+      listModes: async (_provider: string, opts?: { cwd?: string }) => {
+        if (opts?.cwd) {
+          if (failProjectModes) throw new Error("project listModes failed");
+          if (revokeDuringModes) saveModes([]);
+        }
+        return { modes: [{ id: "auto-review" }] };
+      },
+    },
+    agents: {
+      create: async () => {
+        created++;
+        return { id: "agent-1" };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  const box = new Sandbox(() => store.config, store.dir);
+  const bridge = new Bridge(box, new PaseoAdapter(() => fakePaseo));
+
+  // 1. 项目级 listModes(provider, { cwd }) 失败时，即使全局列表包含该模式，也必须直接拒绝。
+  await assert.rejects(
+    () =>
+      bridge.spawn("test", {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        modeId: "auto-review",
+        prompt: "check",
+      }),
+    /模式不可用/,
+  );
+  assert.equal(created, 0);
+
+  // 2. 异步查询项目模式期间撤销白名单，create() 前二次校验必须阻断创建。
+  failProjectModes = false;
+  revokeDuringModes = true;
+  await assert.rejects(
+    () =>
+      bridge.spawn("test", {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        modeId: "auto-review",
+        prompt: "check",
+      }),
+    /未授权使用指定模式/,
+  );
+  assert.equal(created, 0);
 });

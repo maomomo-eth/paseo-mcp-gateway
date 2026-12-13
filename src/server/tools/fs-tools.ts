@@ -3,7 +3,7 @@ import path from "node:path";
 import { RE2JS } from "re2js";
 import { z } from "zod";
 import { idSchema } from "../../shared/types";
-import { Sandbox, Denied, matches, existing } from "../sandbox";
+import { Sandbox, Denied, matches, existing, effectiveProject } from "../sandbox";
 import type { Register } from "../mcp-server";
 
 const max = 2 * 1024 * 1024;
@@ -71,9 +71,13 @@ export function fsTools(add: Register, box: Sandbox) {
     }
     return walk(box.validatePath(id, start, "fsRead"), depth);
   }
-  add("list_allowed_projects", "列出项目、根目录和权限", {}, () =>
-    box.config().projects.map(({ denyGlobs, ...p }) => p),
-  );
+  add("list_allowed_projects", "列出项目、根目录和权限", {}, () => {
+    const { projects, globalRules } = box.config();
+    return projects.map((project) => {
+      const { denyGlobs, ...p } = effectiveProject(project, globalRules);
+      return p;
+    });
+  });
   add(
     "fs_list_dir",
     "列出目录，路径相对项目根目录",

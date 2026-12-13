@@ -46,6 +46,8 @@ export function projectDraft(
     rootPath: option?.rootPath ?? "",
     permissions: permissionsSchema.parse({}),
     allowedProviders: [],
+    allowedModes: [],
+    defaultModes: [],
     denyGlobs: [...defaultDeny],
   };
 }

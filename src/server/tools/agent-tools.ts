@@ -6,16 +6,20 @@ import type { Register } from "../mcp-server";
 export function agentTools(add: Register, bridge: Bridge) {
   const agentId = z.string().min(1).max(200);
   const prompt = z.string().trim().min(1).max(64000);
-  add("paseo_list_providers", "列出可用 Provider 与模型", {}, () =>
+  add("paseo_list_providers", "列出可用 Provider、模型与模式", {}, () =>
     bridge.list(),
   );
   add(
     "paseo_spawn_agent",
-    "在授权项目中启动 Agent",
+    "在授权项目中启动 Agent。未指定模式时省略 modeId，由网关应用默认模式。",
     {
       projectId: idSchema,
       provider: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
       model: z.string().min(1).max(200).optional(),
+      modeId: z
+        .string()
+        .regex(/^[a-zA-Z0-9_.:-]{1,100}$/)
+        .optional(),
       prompt,
       worktree: z.boolean().optional(),
     },

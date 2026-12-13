@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { oauthClient, origin, resource } from "./oauth";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -7,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Gateway } from "../src/server/mcp-server";
 import { Store } from "../src/server/config-store";
+import { GeminiOAuth } from "../src/server/gemini-oauth";
 import { MockAdapter } from "../src/server/paseo-bridge";
 import { serializeBackup } from "../src/client/backup";
 
@@ -197,4 +199,109 @@ test("Gemini 网页版 OAuth 与反代隔离", async (t) => {
     false,
   );
   assert.throws(() => gateway.pair());
+});
+
+test("OAuth 元数据一致性、密钥有效期上限与并发停止保护", async (t) => {
+  const root = fs.mkdtempSync(path.resolve(".integration-"));
+  const store = new Store(root);
+  const port = await freePort();
+  const config = {
+    ...store.config,
+    server: { ...store.config.server, proxyPort: port, publicOrigin: origin },
+  };
+  store.save(store.validate(config));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  await t.test("拒绝不一致的认证方法与损坏会话，并按密钥期限裁剪 expires_in", async () => {
+    const oauth = new GeminiOAuth(origin, store);
+    const redirect = [
+      "https://oauth-redirect",
+      "googleusercontent",
+      "com/r/project",
+    ].join(".");
+    assert.throws(() =>
+      oauth.clientsStore.registerClient!({
+        redirect_uris: [redirect],
+        token_endpoint_auth_method: "private_key_jwt",
+      }),
+    );
+    assert.throws(() =>
+      oauth.clientsStore.registerClient!({
+        redirect_uris: [redirect],
+        token_endpoint_auth_method: "client_secret_basic",
+        client_secret: randomBytes(24).toString("hex"),
+      }),
+    );
+    assert.throws(() =>
+      oauth.clientsStore.registerClient!({
+        redirect_uris: [redirect],
+        token_endpoint_auth_method: "client_secret_post",
+      }),
+    );
+    assert.throws(() =>
+      oauth.clientsStore.registerClient!({
+        redirect_uris: [redirect],
+        token_endpoint_auth_method: "none",
+        client_secret: randomBytes(24).toString("hex"),
+      }),
+    );
+    const shortExpiry = Math.floor(Date.now() / 1000) + 5;
+    const client = await oauth.clientsStore.registerClient!({
+      redirect_uris: [redirect],
+      token_endpoint_auth_method: "client_secret_post",
+      client_secret: randomBytes(24).toString("hex"),
+      client_secret_expires_at: shortExpiry,
+    });
+    const issued = (
+      oauth as unknown as {
+        issue(c: typeof client, until: number): { expires_in: number };
+      }
+    ).issue(client, Math.floor(Date.now() / 1000) + 86400);
+    assert.ok(issued.expires_in > 0 && issued.expires_in <= 5);
+    assert.equal(
+      store.getSession()?.client.token_endpoint_auth_method,
+      "client_secret_post",
+    );
+
+    // 破坏 config.json 中已保存会话（client_secret_post 缺少 client_secret），重启后应拒绝恢复。
+    const file = path.join(root, "config.json");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    delete raw.oauthSession.client.client_secret;
+    fs.writeFileSync(file, JSON.stringify(raw, null, 2), "utf8");
+    const reopened = new Store(root);
+    assert.equal(reopened.getSession(), undefined);
+  });
+
+  await t.test("stop() 与并发 update() 交错后不残留监听且拒绝后续更新", async () => {
+    const gwPort1 = await freePort();
+    const gwPort2 = await freePort();
+    const gwStore = new Store(root);
+    const gw = new Gateway(gwStore, new MockAdapter());
+    const cfg1 = {
+      ...gwStore.config,
+      server: {
+        ...gwStore.config.server,
+        enabled: true,
+        proxyPort: gwPort1,
+        publicOrigin: origin,
+      },
+    };
+    const cfg2 = {
+      ...cfg1,
+      server: { ...cfg1.server, proxyPort: gwPort2 },
+    };
+    // 先建立真实监听，再交错触发换端口更新与 stop()，验证两个端口均不会残留占用。
+    assert.equal((await gw.update(cfg1)).running, true);
+    const updating = gw.update(cfg2);
+    const stopping = gw.stop();
+    await Promise.allSettled([updating, stopping]);
+    assert.equal(gw.state().running, false);
+    await assert.rejects(() => gw.update(cfg2), /已停止/);
+    for (const checkPort of [gwPort1, gwPort2]) {
+      const probe = createServer().listen(checkPort, "127.0.0.1");
+      await once(probe, "listening");
+      probe.close();
+      await once(probe, "close");
+    }
+  });
 });

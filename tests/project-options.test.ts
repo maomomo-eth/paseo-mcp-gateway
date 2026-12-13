@@ -58,6 +58,7 @@ test("选择和手动新增都只创建零权限草稿，保存时仍校验真�
   const draft = projectDraft([], option);
   assert.deepEqual(Object.values(draft.permissions), Array(7).fill(false));
   assert.deepEqual(draft.allowedProviders, []);
+  assert.deepEqual(draft.allowedModes, []);
   assert.deepEqual(draft.denyGlobs, defaultDeny);
   draft.permissions.fsRead = true;
   assert.equal(manual.permissions.fsRead, false);

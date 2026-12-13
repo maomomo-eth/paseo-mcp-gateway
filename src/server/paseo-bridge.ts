@@ -6,6 +6,7 @@ import { Denied, Sandbox } from "./sandbox";
 export interface Task {
   provider: string;
   model?: string;
+  modeId?: string;
   prompt: string;
   worktree?: boolean;
 }
@@ -14,8 +15,8 @@ export interface Progress {
   output: string;
 }
 export interface PaseoHostAdapter {
-  list(): Promise<{ provider: string; models: string[] }[]>;
-  spawn(root: string, task: Task): Promise<string>;
+  list(): Promise<{ provider: string; models: string[]; modes: string[] }[]>;
+  spawn(root: string, task: Task, beforeCreate?: () => void): Promise<string>;
   send(id: string, prompt: string): Promise<void>;
   status(id: string): Promise<Progress>;
 }
@@ -30,26 +31,42 @@ export class PaseoAdapter implements PaseoHostAdapter {
     );
     return Promise.all(
       available.map(async ({ provider }) => {
-        const result = await providers.listModels(provider).catch(() => null);
+        const [modelsResult, modesResult] = await Promise.all([
+          providers.listModels(provider).catch(() => null),
+          providers.listModes(provider).catch(() => null),
+        ]);
         return {
           provider,
           models:
-            result?.models
+            modelsResult?.models
               ?.filter((m) => m.isSelectable !== false)
               .map((m) => m.id) ?? [],
+          modes: modesResult?.modes?.map((m) => m.id) ?? [],
         };
       }),
     );
   }
-  async spawn(cwd: string, t: Task) {
+  async spawn(cwd: string, t: Task, beforeCreate?: () => void) {
     const provider = t.provider;
     const info = (await this.list()).find((p) => p.provider === provider);
     if (!info) throw new Denied("Provider 不可用");
     const model = t.model ?? info.models[0];
     if (!model || !info.models.includes(model)) throw new Denied("模型不可用");
+    if (t.modeId) {
+      const modesResult = await this.api()
+        .providers.listModes(provider, { cwd })
+        .catch(() => null);
+      const availableModes = modesResult?.modes?.map((m) => m.id);
+      if (!availableModes || !availableModes.includes(t.modeId))
+        throw new Denied("模式不可用");
+    }
+    beforeCreate?.();
     const handle = await this.api().agents.create({
       cwd,
-      config: { provider: provider + "/" + model },
+      config: {
+        provider: provider + "/" + model,
+        ...(t.modeId ? { modeId: t.modeId } : {}),
+      },
       prompt: t.prompt,
       worktree: t.worktree
         ? { mode: "branch-off", newBranch: "gateway-" + randomUUID() }
@@ -90,11 +107,20 @@ export class PaseoAdapter implements PaseoHostAdapter {
 export class MockAdapter implements PaseoHostAdapter {
   private tasks = new Map<string, { until: number; text: string }>();
   async list() {
-    return [{ provider: "mock", models: ["echo"] }];
+    return [
+      {
+        provider: "mock",
+        models: ["echo"],
+        modes: ["auto-review", "full-access"],
+      },
+    ];
   }
-  async spawn(_root: string, t: Task) {
+  async spawn(_root: string, t: Task, beforeCreate?: () => void) {
     if (t.provider !== "mock" || (t.model && t.model !== "echo") || t.worktree)
       throw new Denied("Mock 仅支持 mock/echo，不创建工作树");
+    if (t.modeId && !["auto-review", "full-access"].includes(t.modeId))
+      throw new Denied("模式不可用");
+    beforeCreate?.();
     const id = randomUUID();
     await this.send(id, t.prompt);
     return id;
@@ -113,11 +139,20 @@ export class MockAdapter implements PaseoHostAdapter {
   }
 }
 
+function defaultMode(modes: string[], provider: string) {
+  const prefix = provider + "/";
+  return (
+    modes.find((mode) => mode.startsWith(prefix))?.slice(prefix.length) ??
+    modes.find((mode) => !mode.includes("/"))
+  );
+}
+
 type Owner = {
   projectId: string;
   root: string;
   provider: string;
   model?: string;
+  modeId?: string;
 };
 export class Bridge {
   private owners = new Map<string, Owner>();
@@ -143,7 +178,16 @@ export class Bridge {
         !(owner.model && allowed.includes(owner.provider + "/" + owner.model)))
     )
       throw new Denied("项目或模型已被限制");
+    if (owner.modeId) {
+      const modes = project.allowedModes;
+      if (
+        !modes.includes(owner.modeId) &&
+        !modes.includes(owner.provider + "/" + owner.modeId)
+      )
+        throw new Denied("该项目未授权使用指定模式");
+    }
     this.box.validatePath(owner.projectId, ".", "allowAgentOrchestration");
+    return project;
   }
   private owner(id: string) {
     const current = this.owners.get(id);
@@ -177,21 +221,35 @@ export class Bridge {
   }
   spawn(projectId: string, task: Task) {
     return this.schedule(async () => {
-      const root = this.box.project(
+      const { rootPath: root, defaultModes } = this.box.project(
         projectId,
         "allowAgentOrchestration",
-      ).rootPath;
+      );
+      const modeId = task.modeId ?? defaultMode(defaultModes, task.provider);
       const owner = {
         projectId,
         root,
         provider: task.provider,
         model: task.model,
+        modeId,
       };
       this.check(owner);
       await this.reserve();
-      this.check(owner);
-      if (task.worktree) this.box.project(projectId, "gitWrite");
-      const agentId = await this.adapter.spawn(root, task);
+      const verifyBeforeCreate = () => {
+        const current = this.check(owner);
+        if (
+          !task.modeId &&
+          defaultMode(current.defaultModes, task.provider) !== modeId
+        )
+          throw new Denied("默认 Agent 模式已变更，请重试");
+        if (task.worktree) this.box.project(projectId, "gitWrite");
+      };
+      verifyBeforeCreate();
+      const agentId = await this.adapter.spawn(
+        root,
+        { ...task, modeId },
+        verifyBeforeCreate,
+      );
       this.owners.set(agentId, owner);
       this.active.add(agentId);
       return { agentId };
