@@ -56,7 +56,9 @@ test("选择和手动新增都只创建零权限草稿，保存时仍校验真�
   assert.equal(manual.name, "");
   const [option] = projectOptions([hostProject(root)], []);
   const draft = projectDraft([], option);
-  assert.deepEqual(Object.values(draft.permissions), Array(7).fill(false));
+  assert.equal(draft.permissions.allowWorktreeAccess, false);
+  assert.equal(draft.permissions.runChecks, false);
+  assert.ok(Object.values(draft.permissions).every(value => value === false));
   assert.deepEqual(draft.allowedProviders, []);
   assert.deepEqual(draft.allowedModes, []);
   assert.deepEqual(draft.denyGlobs, defaultDeny);

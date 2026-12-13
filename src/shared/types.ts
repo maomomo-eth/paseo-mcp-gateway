@@ -16,6 +16,8 @@ export const permissionsSchema = z.strictObject({
   gitRead: flag,
   gitWrite: flag,
   gitPush: flag,
+  allowWorktreeAccess: flag,
+  runChecks: flag,
   allowAgentOrchestration: flag,
 });
 export type Permission = keyof z.infer<typeof permissionsSchema>;
@@ -51,6 +53,7 @@ export const projectSchema = rulesSchema.extend({
   name: z.string().trim().min(1).max(120),
   rootPath: z.string().min(1).max(4096),
   permissions: permissionsSchema,
+  checkImage: z.string().trim().max(200).regex(/^(?:[a-z0-9][a-z0-9._/:-]*(?:@sha256:[a-f0-9]{64})?)?$/).optional(),
   denyGlobs: list.default(defaultDeny),
 });
 const relayHost = z
@@ -101,6 +104,7 @@ export const configSchema = z.strictObject({
   globalRules: rulesSchema.prefault({}),
   projects: z.array(projectSchema).max(100).default([]),
   maxConcurrentAgents: z.number().int().min(1).max(20).default(3),
+  webFirst: z.boolean().default(true),
 });
 export type Config = z.infer<typeof configSchema>;
 export type Project = z.infer<typeof projectSchema>;
@@ -154,4 +158,25 @@ export const recent = defineRpc({
   name: "gateway.recent",
   input: z.object({}),
   output: z.array(auditSchema),
+});
+export const taskBoard = defineRpc({
+  name: "gateway.tasks",
+  input: z.object({}),
+  output: z.array(z.object({
+    projectId: idSchema, taskId: idSchema, workspaceId: idSchema.optional(),
+    goal: z.string(), summary: z.string(), status: z.enum(["open", "closed"]),
+    changedFiles: z.array(z.string()), updatedAt: z.number(), leaseUntil: z.number(),
+    stats: z.object({ calls: z.number(), failed: z.number(), writes: z.number() }),
+    agentCalls: z.number(), lastCheck: z.string().optional(),
+  })),
+});
+export const delegateTask = defineRpc({
+  name: "gateway.delegate",
+  input: z.strictObject({
+    goal: z.string(), summary: z.string(),
+    projectId: idSchema, taskId: idSchema,
+    provider: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+    model: z.string().trim().min(1).max(200).optional(),
+  }),
+  output: z.object({ agentId: z.string() }),
 });

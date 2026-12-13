@@ -4,7 +4,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import path from "node:path";
 import os from "node:os";
-import { management, recent, pairing, relayStatus } from "../shared/types";
+import { management, recent, pairing, relayStatus, taskBoard, delegateTask } from "../shared/types";
 import { Store } from "./config-store";
 import { Gateway } from "./mcp-server";
 import { PaseoAdapter, MockAdapter } from "./paseo-bridge";
@@ -24,6 +24,18 @@ export default function contribute(server: PluginServerContext) {
   );
   const ready = gateway.start();
   server.handle(relayStatus, () => gateway.relay.status);
+  server.handle(taskBoard, async () => {
+    await ready;
+    return gateway.tasks.board();
+  });
+  server.handle(delegateTask, async (input, context) => {
+    api = context.paseo;
+    await ready;
+    const task = gateway.tasks.board(input.projectId).find(t => t.taskId === input.taskId);
+    if (!task || task.goal !== input.goal || task.summary !== input.summary)
+      throw new Denied("任务内容已变化，请重新核对后委派");
+    return gateway.bridge.delegate(input.projectId, input.taskId, input.provider, input.model);
+  });
   server.handle(management, async (input, context) => {
     api = context.paseo;
     await ready;

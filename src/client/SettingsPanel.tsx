@@ -35,6 +35,7 @@ import {
   type Rules,
 } from "../shared/types";
 import { GeminiActions } from "./GeminiActions";
+import { TaskBoard } from "./TaskBoard";
 import { serializeBackup } from "./backup";
 import { clearStaleRelayPasswords } from "./relay-draft";
 import { copyToClipboard, downloadBackup } from "./web";
@@ -115,6 +116,8 @@ const names: Record<Permission, string> = {
   gitRead: "查看 Git",
   gitWrite: "分支、暂存与提交",
   gitPush: "推送到远端",
+  allowWorktreeAccess: "访问已核验的 Git 工作树",
+  runChecks: "执行隔离验证",
   allowAgentOrchestration: "调度 Paseo Agent",
 };
 
@@ -313,6 +316,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const passwords = useRef<RelayPasswords>({});
   const [open, setOpen] = useState("");
   const [expanded, setExpanded] = useState({
+    tasks: true,
     globalRules: false,
     projects: true,
     gateway: false,
@@ -575,6 +579,19 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
         key={epoch}
       >
         <Section
+          {...section("tasks")}
+          title="任务中心"
+          summary="状态、租约、检查、独立完成率与人工委派"
+        >
+          <TaskBoard
+            host={host}
+            theme={theme}
+            projects={saved.projects}
+            globalRules={saved.globalRules}
+            enabled={expanded.tasks}
+          />
+        </Section>
+        <Section
           {...section("globalRules")}
           title="全局配置"
           summary="Provider、Agent 模式与拒绝规则"
@@ -665,6 +682,13 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                         }
                       />
                     ))}
+                    {p.permissions.runChecks && (
+                      <SettingsInput
+                        label="隔离验证镜像（本地 Docker）"
+                        initialValue={p.checkImage ?? ""}
+                        onChangeText={checkImage => update({ checkImage })}
+                      />
+                    )}
                     <RuleFields
                       theme={theme}
                       rules={p}
@@ -689,6 +713,11 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
             label="启用 OAuth MCP 服务"
             value={cfg.server.enabled}
             onValueChange={(enabled) => server({ enabled })}
+          />
+          <SettingsSwitch
+            label="网页优先（关闭 MCP 直接调度 Agent）"
+            value={cfg.webFirst}
+            onValueChange={(webFirst) => edit({ webFirst })}
           />
           <SettingsInput
             label="并发 Agent 上限"

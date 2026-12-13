@@ -6,6 +6,11 @@ import type { Register } from "../mcp-server";
 export function agentTools(add: Register, bridge: Bridge) {
   const agentId = z.string().min(1).max(200);
   const prompt = z.string().trim().min(1).max(64000);
+  const dispatch = {
+    taskId: idSchema.optional().describe("已绑定目录的持久任务 ID"),
+    operationId: idSchema.optional().describe("同一次调度重试时复用的操作 ID"),
+    timeoutMs: z.int().min(1).max(120000).optional(),
+  };
   add("paseo_list_providers", "列出可用 Provider、模型与模式", {}, () =>
     bridge.list(),
   );
@@ -21,6 +26,8 @@ export function agentTools(add: Register, bridge: Bridge) {
     "在授权项目中启动 Agent。未指定模式时省略 modeId，由网关应用默认模式。",
     {
       projectId: idSchema,
+      ...dispatch,
+      worktreeId: idSchema.optional().describe("git_worktree_list 返回的 MCP 工作树 ID，区别于宿主 workspaceId"),
       workspaceId: z
         .string()
         .trim()
@@ -44,8 +51,9 @@ export function agentTools(add: Register, bridge: Bridge) {
   add(
     "paseo_send_prompt",
     "仅向本网关管理的 Agent 追加指令，当前任务不中断",
-    { agentId, prompt },
-    (a, signal) => bridge.send(a.agentId, a.prompt, signal),
+    { agentId, prompt, ...dispatch },
+    ({ agentId, prompt, ...options }, signal) =>
+      bridge.send(agentId, prompt, signal, options),
   );
   add("paseo_get_agent_status", "查询当前状态与最新输出", { agentId }, (a) =>
     bridge.status(a.agentId),

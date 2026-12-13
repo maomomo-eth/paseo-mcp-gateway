@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import path from "node:path";
 import picomatch from "picomatch";
@@ -8,6 +9,7 @@ import {
   type Project,
   type Rules,
 } from "../shared/types";
+import { linkedWorkspace, linkedWorkspaces, workspaceId } from "./workspaces";
 
 export class Denied extends Error {}
 export function inside(root: string, target: string) {
@@ -29,42 +31,9 @@ export function existing(file: string) {
   return fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
-function gitPointer(file: string, prefix = "") {
-  const st = existing(file);
-  if (!st?.isFile() || st.nlink !== 1 || st.size > 8192)
-    throw new Denied("工作树登记无效");
-  const value = fs.readFileSync(file, "utf8").replace(/\r?\n$/, "");
-  if (!value.startsWith(prefix) || value.length === prefix.length)
-    throw new Denied("工作树指针无效");
-  return path.resolve(path.dirname(file), value.slice(prefix.length));
-}
-
-// 只从授权仓库出发；外部工作树和主仓库必须相互指向，不能只相信宿主上报的目录。
-function linkedRoots(root: string) {
-  const git = path.join(root, ".git");
-  const registry = path.join(git, "worktrees");
-  const roots: string[] = [];
-  if (!existing(git)?.isDirectory() || !existing(registry)?.isDirectory())
-    return roots;
-  for (const entry of fs.readdirSync(registry, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    try {
-      const admin = path.join(registry, entry.name);
-      const file = gitPointer(path.join(admin, "gitdir"));
-      const dir = path.dirname(file);
-      if (
-        path.basename(file) === ".git" &&
-        dir !== path.parse(dir).root &&
-        fs.realpathSync(dir) === dir &&
-        gitPointer(file, "gitdir: ") === admin &&
-        gitPointer(path.join(admin, "commondir")) === git
-      )
-        roots.push(dir);
-    } catch {
-      // 已移除、损坏或不可访问的登记不能作为授权依据。
-    }
-  }
-  return roots;
+function requireWorktreeAccess(p: Project) {
+  if (p.permissions.allowWorktreeAccess !== true)
+    throw new Denied("未授权：allowWorktreeAccess");
 }
 
 export function effectiveProject(p: Project, global: Rules): Project {
@@ -80,17 +49,96 @@ export function effectiveProject(p: Project, global: Rules): Project {
 }
 
 export class Sandbox {
+  private readonly scope = new AsyncLocalStorage<{
+    projectId: string;
+    workspaceId: string;
+    gitDir?: string;
+  } | undefined>();
+
   constructor(
     readonly config: () => Config,
     readonly dataDir: string,
   ) {}
 
-  project(id: string, permission: Permission) {
+  inWorkspace<T>(
+    projectId: string,
+    workspaceId: string | undefined,
+    fn: () => T,
+  ): T {
+    if (workspaceId === undefined) return this.scope.run(undefined, fn);
+    return this.scope.run({ projectId, workspaceId }, () => {
+      this.scopedProject(this.configuredProject(projectId));
+      return fn();
+    });
+  }
+
+  private configuredProject(id: string) {
     const { projects, globalRules } = this.config();
     const p = projects.find((item) => item.id === id);
     if (!p) throw new Denied("项目不存在");
-    if (!p.permissions[permission]) throw new Denied("未授权：" + permission);
     return effectiveProject(p, globalRules);
+  }
+
+  private scopedProject(p: Project): Project {
+    const scope = this.scope.getStore();
+    if (!scope) return p;
+    if (scope.projectId !== p.id) throw new Denied("工作树与项目不匹配");
+    requireWorktreeAccess(p);
+    const root = this.validateUnder(p, p.rootPath, ".");
+    if (!existing(path.join(root, ".git"))?.isDirectory())
+      throw new Denied("项目必须是独立 Git 仓库根目录");
+    const matchesId = (dir: string) =>
+      workspaceId(p.id, root, dir) === scope.workspaceId;
+    if (matchesId(root)) return p;
+    // 仅保留登记位置，每次操作仍重新核验指针、项目边界和权限。
+    const linked = scope.gitDir
+      ? linkedWorkspace(root, scope.gitDir)
+      : linkedWorkspaces(root).find((w) => matchesId(w.rootPath));
+    if (
+      !linked ||
+      !matchesId(linked.rootPath) ||
+      !this.externalRoot(linked.rootPath)
+    )
+      throw new Denied("工作树不存在或未授权");
+    scope.gitDir = linked.gitDir;
+    return { ...p, rootPath: linked.rootPath };
+  }
+
+  workspaceRoot(id: string) {
+    return this.scopedProject(this.configuredProject(id)).rootPath;
+  }
+
+  project(id: string, permission: Permission) {
+    const p = this.configuredProject(id);
+    if (!p.permissions[permission]) throw new Denied("未授权：" + permission);
+    if (
+      this.scope.getStore() &&
+      !["fsRead", "fsWrite", "fsDelete", "gitRead", "gitWrite", "gitPush", "runChecks"].includes(permission)
+    )
+      throw new Denied("工作树作用域仅限文件和 Git 工具");
+    return this.scopedProject(p);
+  }
+
+  gitRepository(id: string, permission: Permission) {
+    const cwd = this.validatePath(id, ".", permission);
+    const gitDir = this.scope.getStore()?.gitDir ?? path.join(cwd, ".git");
+    if (!existing(gitDir)?.isDirectory() || fs.realpathSync(gitDir) !== gitDir)
+      throw new Denied("项目必须是独立 Git 仓库根目录");
+    return { cwd, gitDir };
+  }
+
+  worktreeDestination(id: string, dir: string) {
+    const p = this.project(id, "gitWrite");
+    requireWorktreeAccess(p);
+    if (
+      this.scope.getStore()?.gitDir ||
+      path.dirname(dir) !== path.dirname(p.rootPath) ||
+      !this.externalRoot(dir) ||
+      existing(dir)
+    )
+      throw new Denied("工作树目标未授权");
+    const registry = existing(path.join(p.rootPath, ".git", "worktrees"));
+    if (registry && !registry.isDirectory()) throw new Denied("工作树登记无效");
   }
 
   validatePath(projectId: string, input: string, permission: Permission) {
@@ -107,21 +155,13 @@ export class Sandbox {
   }
 
   worktreeFilter(projectId: string) {
-    const root = this.validatePath(projectId, ".", "gitRead");
-    const linked = new Set(linkedRoots(root));
-    return (dir: string, prunable: boolean) => {
-      if (!path.isAbsolute(dir) || path.resolve(dir) !== dir) return false;
-      try {
-        if (inside(root, dir))
-          return this.validatePath(projectId, dir, "gitRead") === dir;
-        return (
-          this.externalRoot(dir) &&
-          (linked.has(dir) || (prunable && !existing(dir)))
-        );
-      } catch {
-        return false;
-      }
-    };
+    this.project(projectId, "gitRead");
+    const root = this.configuredProject(projectId).rootPath;
+    const linked = new Set(linkedWorkspaces(root).map((w) => w.rootPath));
+    return (dir: string) =>
+      dir === root || (linked.has(dir) && this.externalRoot(dir))
+        ? workspaceId(projectId, root, dir)
+        : undefined;
   }
 
   // 每次查询重新建立目录范围，不跨异步调用缓存授权结果。
@@ -141,7 +181,8 @@ export class Sandbox {
         linked = allowed.flatMap(({ id }) => {
           try {
             const root = this.validatePath(id, ".", "allowAgentOrchestration");
-            return linkedRoots(root)
+            return linkedWorkspaces(root)
+              .map((w) => w.rootPath)
               .filter((dir) => this.externalRoot(dir))
               .map((rootPath) => ({ id, rootPath }));
           } catch {

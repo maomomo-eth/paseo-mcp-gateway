@@ -1,5 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -7,14 +7,21 @@ import { z } from "zod";
 import { idSchema } from "../shared/types";
 import { atomic } from "./config-store";
 import { Denied, Sandbox } from "./sandbox";
+import type { Tasks } from "./tasks";
 
-export interface Task {
+interface Dispatch {
+  taskId?: string;
+  operationId?: string;
+  timeoutMs?: number;
+}
+export interface Task extends Dispatch {
   provider: string;
   model?: string;
   modeId?: string;
   prompt: string;
   worktree?: boolean;
   workspaceId?: string;
+  worktreeId?: string;
 }
 type Status =
   | "running"
@@ -304,9 +311,19 @@ function defaultMode(modes: string[], provider: string) {
 }
 
 const maxOwners = 2000;
+const digest = (...values: unknown[]) =>
+  createHash("sha256").update(JSON.stringify(values), "utf8").digest("hex");
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const ownerSchema = z.strictObject({
   projectId: idSchema,
   root: z.string().min(1).max(4096).refine(path.isAbsolute),
+  cwd: z.string().min(1).max(4096).refine(path.isAbsolute).optional(),
+  taskId: idSchema.optional(),
+  worktreeId: idSchema.optional(),
+  workspaceId: z.string().min(1).max(200).optional(),
+  operationId: idSchema.optional(),
+  fingerprint: hash.optional(),
+  sent: z.array(z.tuple([hash, hash])).max(64).optional(),
   provider: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
   model: z.string().min(1).max(200).optional(),
   modeId: z
@@ -319,17 +336,22 @@ const ownersSchema = z
   .array(z.tuple([z.string().min(1).max(200), ownerSchema]))
   .max(maxOwners);
 const busy = (s: Status) => s === "running" || s === "waiting_permission";
+type Job = { projectId: string; run: () => Promise<boolean> };
 
 export class Bridge {
   private owners = new Map<string, Owner>();
   private readonly file: string;
   private restored = false;
   private active = new Set<string>();
-  private queue = Promise.resolve();
+  private queue: Job[] = [];
+  private draining = false;
+  private lastProject?: string;
+  private readonly pending = new Set<string>();
   constructor(
     private box: Sandbox,
     private adapter: PaseoHostAdapter,
     private sessionToken: () => string | undefined = () => "standalone",
+    private tasks?: Tasks,
   ) {
     this.file = path.join(box.dataDir, "agents.json");
     try {
@@ -346,6 +368,11 @@ export class Bridge {
   }
   projectOf(id: string) {
     return this.owners.get(id)?.projectId;
+  }
+  private boundRoot(projectId: string, taskId?: string, worktreeId?: string) {
+    if (taskId && !this.tasks) throw new Denied("任务服务不可用");
+    const target = this.tasks?.resolve(projectId, taskId, worktreeId) ?? worktreeId;
+    return this.box.inWorkspace(projectId, target, () => this.box.workspaceRoot(projectId));
   }
   private check(owner: Owner) {
     const project = this.box.project(
@@ -369,6 +396,9 @@ export class Bridge {
         throw new Denied("该项目未授权使用指定模式");
     }
     this.box.validatePath(owner.projectId, ".", "allowAgentOrchestration");
+    if ((owner.taskId || owner.worktreeId) &&
+        this.boundRoot(owner.projectId, owner.taskId, owner.worktreeId) !== owner.cwd)
+      throw new Denied("任务工作区已变更");
     return project;
   }
   private owner(id: string) {
@@ -395,9 +425,15 @@ export class Bridge {
     const owner = this.owners.get(a.agentId);
     if (owner) this.check(owner);
     const projectId = resolve(a.cwd);
-    if (!projectId || (owner && owner.projectId !== projectId))
+    if (!projectId || (owner && (owner.projectId !== projectId ||
+        (owner.cwd && owner.cwd !== a.cwd))))
       throw new Denied("Agent 不存在或未授权");
-    return { projectId, managedByGateway: !!owner };
+    return {
+      projectId, managedByGateway: !!owner,
+      ...(owner?.taskId ? { taskId: owner.taskId } : {}),
+      ...(owner?.worktreeId ? { worktreeId: owner.worktreeId } : {}),
+      ...(owner?.workspaceId ? { workspaceId: owner.workspaceId } : {}),
+    };
   }
   async listAgents(projectId?: string) {
     if (projectId) this.box.project(projectId, "allowAgentOrchestration");
@@ -417,17 +453,96 @@ export class Bridge {
     if (!a || a.agentId !== id) throw new Denied("Agent 不存在或未授权");
     return a;
   }
-  // 串行预留名额，防止多个异步请求同时通过并发检查。
-  private schedule<T>(fn: () => Promise<T>) {
-    const result = this.queue.then(fn);
-    this.queue = result.then(
-      () => {},
-      () => {},
-    );
-    return result;
+  // 每轮各项目只取队首，名额占满时也允许其他项目向运行中的 Agent 追加。
+  private async drain() {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      while (this.queue.length) {
+        let progressed = false;
+        const projects = new Set(this.queue.map((job) => job.projectId));
+        if (this.lastProject && projects.delete(this.lastProject))
+          projects.add(this.lastProject);
+        for (const project of projects) {
+          const job = this.queue.find((j) => j.projectId === project);
+          if (job && await job.run()) {
+            this.queue = this.queue.filter((j) => j !== job);
+            progressed = true;
+          }
+        }
+        if (!progressed && this.queue.length) await sleep(100);
+      }
+    } finally {
+      this.draining = false;
+    }
   }
+
+  private schedule<T extends object>(
+    projectId: string,
+    options: Dispatch,
+    signal: AbortSignal | undefined,
+    panel: boolean,
+    fn: (verify: () => void) => Promise<T | undefined>,
+  ): Promise<T> {
+    if (signal?.aborted) throw new Denied("请求已取消");
+    const session = panel ? undefined : this.sessionToken();
+    const initialWebFirst = this.box.config().webFirst;
+    const deadline = Date.now() + Math.min(options.timeoutMs ?? 30000, 120000);
+    let expired = false;
+    const verify = () => {
+      if (signal?.aborted) throw new Denied("请求已取消");
+      if (expired || Date.now() >= deadline) throw new Denied("Agent 调度超时");
+      if (panel) return;
+      if (!session || session !== this.sessionToken()) throw new Denied("授权已失效");
+      // 旧版独立调用没有任务服务，网页入口另由 catalog 控制。
+      if (this.box.config().webFirst && (this.tasks || !initialWebFirst))
+        throw new Denied("网页优先模式已关闭 Agent 调度");
+    };
+    verify();
+    if (this.queue.length >= 32 || this.queue.filter((j) => j.projectId === projectId).length >= 8)
+      throw new Denied("Agent 调度队列已满");
+    return new Promise<T>((resolve, reject) => {
+      let stop: () => void;
+      const cancelled = new Promise<void>((done) => { stop = done; });
+      const cancel = () => {
+        expired = true;
+        stop();
+        this.queue = this.queue.filter((j) => j !== job);
+        reject(new Denied(signal?.aborted ? "请求已取消" : "Agent 调度超时"));
+        cleanup();
+      };
+      const timer = setTimeout(cancel, deadline - Date.now());
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+      };
+      const job: Job = {
+        projectId,
+        run: async () => {
+          try {
+            verify();
+            const value = await Promise.race([fn(verify), cancelled]);
+            verify();
+            if (!value) {
+              if (options.taskId || options.operationId || options.timeoutMs) return false;
+              throw new Denied("Agent 并发已满");
+            }
+            this.lastProject = projectId;
+            resolve(value);
+          } catch (error) {
+            reject(error);
+          }
+          cleanup();
+          return true;
+        },
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      this.queue.push(job);
+      void this.drain();
+    });
+  }
+
   private async reserve(id?: string) {
-    // RPC 上下文在启动时尚不可用，首次写操作再从宿主恢复并发统计。
     if (!this.restored && this.owners.size) {
       for (const a of await this.adapter.listAgents()) {
         if (this.owners.has(a.agentId) && busy(a.status))
@@ -440,102 +555,161 @@ export class Bridge {
       }
     }
     this.restored = true;
-    if (
-      !(id && this.active.has(id)) &&
-      this.active.size >= this.box.config().maxConcurrentAgents
-    )
-      throw new Denied("Agent 并发已满");
+    return (id && this.active.has(id)) ||
+      this.active.size + this.pending.size < this.box.config().maxConcurrentAgents;
   }
-  private captureSession(signal?: AbortSignal) {
-    if (signal?.aborted) throw new Denied("请求已取消");
-    const token = this.sessionToken();
-    if (!token) throw new Denied("授权已失效");
-    return token;
+
+  private persist(id: string, owner: Owner) {
+    const next = new Map(this.owners);
+    next.set(id, owner);
+    if (next.size > maxOwners) {
+      for (const key of next.keys()) {
+        if (!this.active.has(key)) {
+          next.delete(key);
+          break;
+        }
+      }
+    }
+    try {
+      atomic(this.file, Array.from(next));
+    } catch {
+      throw new Denied("Agent 操作已执行，但归属保存失败");
+    }
+    this.owners = next;
   }
-  private assertSession(expected: string, signal?: AbortSignal) {
-    if (signal?.aborted) throw new Denied("请求已取消");
-    const current = this.sessionToken();
-    if (!current || current !== expected) throw new Denied("授权已失效");
+
+  async delegate(projectId: string, taskId: string, provider: string, model?: string) {
+    if (!ownerSchema.shape.provider.safeParse(provider).success ||
+        !ownerSchema.shape.model.safeParse(model).success)
+      throw new Denied("请明确指定可用的 Provider 和模型");
+    const task = this.tasks?.board(projectId).find((t) => t.taskId === taskId);
+    if (!task || task.status !== "open") throw new Denied("任务不存在或已关闭");
+    return this.create(projectId, {
+      provider, model, taskId,
+      prompt: "任务目标：" + task.goal + "\n任务摘要：" + task.summary,
+    }, undefined, true);
   }
+
   async spawn(projectId: string, task: Task, signal?: AbortSignal) {
-    const expected = this.captureSession(signal);
-    if (task.workspaceId !== undefined && task.worktree)
-      throw new Denied("workspaceId 不能与 worktree: true 同用");
-    return this.schedule(async () => {
-      this.assertSession(expected, signal);
-      const { rootPath: root, defaultModes } = this.box.project(
-        projectId,
-        "allowAgentOrchestration",
-      );
-      const modeId = task.modeId ?? defaultMode(defaultModes, task.provider);
-      const owner = {
-        projectId,
-        root,
-        provider: task.provider,
-        model: task.model,
-        modeId,
-      };
-      this.check(owner);
-      await this.reserve();
+    return this.create(projectId, { ...task }, signal, false);
+  }
+
+  private async create(projectId: string, task: Task, signal: AbortSignal | undefined, panel: boolean) {
+    const { taskId, operationId, workspaceId } = task;
+    if (task.worktree && (workspaceId || taskId || task.worktreeId))
+      throw new Denied("指定任务或工作区不能与 worktree: true 同用");
+    const worktreeId = this.tasks?.resolve(projectId, taskId, task.worktreeId) ?? task.worktreeId;
+    const bound = !!(taskId || worktreeId);
+    const cwd = this.boundRoot(projectId, taskId, worktreeId);
+    const project = this.box.project(projectId, "allowAgentOrchestration");
+    const modeId = task.modeId ?? defaultMode(project.defaultModes, task.provider);
+    const fingerprint = digest(taskId, worktreeId, workspaceId, task.provider,
+      task.model, modeId, !!task.worktree, task.prompt);
+    const owner: Owner = {
+      projectId, root: project.rootPath, provider: task.provider, model: task.model,
+      modeId, taskId, worktreeId, workspaceId, operationId,
+      cwd: bound || (!workspaceId && !task.worktree) ? cwd : undefined,
+      fingerprint: taskId || operationId ? fingerprint : undefined,
+    };
+    this.check(owner);
+    return this.schedule(projectId, task, signal, panel, async (authorized) => {
       const verify = () => {
-        this.assertSession(expected, signal);
+        authorized();
         const current = this.check(owner);
-        if (
-          !task.modeId &&
-          defaultMode(current.defaultModes, task.provider) !== modeId
-        )
+        if (!task.modeId && defaultMode(current.defaultModes, task.provider) !== modeId)
           throw new Denied("默认 Agent 模式已变更，请重试");
         if (task.worktree) this.box.project(projectId, "gitWrite");
       };
       verify();
-      const agentId = await this.adapter.spawn(
-        root,
-        { ...task, modeId },
-        (workspace) => {
-          verify();
-          if (task.workspaceId === undefined) return;
-          const resolve = this.box.agentScope(projectId);
-          if (
-            !workspace ||
-            workspace.workspaceId !== task.workspaceId ||
-            resolve(workspace.cwd) !== projectId ||
-            resolve(workspace.projectRootPath) !== projectId
-          )
-            throw new Denied("工作区不存在或未授权");
-        },
-      );
-      this.active.add(agentId);
-      const next = new Map(this.owners);
-      next.set(agentId, owner);
-      if (next.size > maxOwners) {
-        for (const key of next.keys()) {
-          if (!this.active.has(key)) {
-            next.delete(key);
-            break;
+      for (const [agentId, prior] of this.owners) {
+        if (prior.projectId !== projectId) continue;
+        if (!(operationId && operationId === prior.operationId) &&
+            !(taskId && taskId === prior.taskId && (panel || !operationId))) continue;
+        if (prior.fingerprint !== fingerprint) {
+          if (panel) continue;
+          throw new Denied("操作 ID 或任务已用于其他调度");
+        }
+        const agent = await this.lookup(agentId);
+        verify();
+        this.authorize(agent);
+        return { agentId };
+      }
+      const key = digest("spawn", projectId, operationId ?? taskId ?? randomUUID());
+      if (this.pending.has(key) || !await this.reserve()) return;
+      verify();
+      try {
+        const agentId = await this.adapter.spawn(
+          cwd,
+          { ...task, modeId },
+          (workspace) => {
+            verify();
+            if (workspaceId) {
+              const resolve = this.box.agentScope(projectId);
+              if (!workspace || workspace.workspaceId !== workspaceId ||
+                  resolve(workspace.cwd) !== projectId ||
+                  resolve(workspace.projectRootPath) !== projectId ||
+                  (bound && workspace.cwd !== cwd))
+                throw new Denied("工作区不存在或未授权");
+              owner.cwd = workspace.cwd;
+            }
+            // 在真正交给宿主时占位，超时的前置查询不能占用并发名额。
+            this.pending.add(key);
+          },
+        );
+        this.active.add(agentId);
+        if (bound || workspaceId || task.worktree || operationId) {
+          const actual = await this.adapter.describe(agentId);
+          if (actual || bound || task.worktree || operationId) {
+            if (!actual || actual.agentId !== agentId ||
+                (owner.cwd && actual.cwd !== owner.cwd) ||
+                (task.worktree && actual.cwd === cwd) ||
+                this.box.agentScope(projectId)(actual.cwd) !== projectId)
+              throw new Denied("Agent 实际目录未授权");
+            owner.cwd = actual.cwd;
           }
         }
+        this.persist(agentId, owner);
+        if (panel && taskId) this.tasks?.record(taskId, "panel_delegate", { projectId }, true);
+        verify();
+        return { agentId };
+      } finally {
+        this.pending.delete(key);
       }
-      try {
-        atomic(this.file, Array.from(next));
-      } catch {
-        throw new Denied("Agent 已创建，但归属保存失败，仅允许只读查询");
-      }
-      this.owners = next;
-      return { agentId };
     });
   }
-  async send(id: string, prompt: string, signal?: AbortSignal) {
-    const expected = this.captureSession(signal);
-    return this.schedule(async () => {
-      this.assertSession(expected, signal);
-      this.owner(id);
-      await this.reserve(id);
+
+  async send(id: string, prompt: string, signal?: AbortSignal, options: Dispatch = {}) {
+    const { projectId, taskId } = this.owner(id);
+    if (options.taskId !== undefined && options.taskId !== taskId)
+      throw new Denied("Agent 与任务不匹配");
+    const key = digest("send", id, taskId, options.operationId, options.operationId ? null : prompt);
+    const fingerprint = digest(prompt);
+    return this.schedule(projectId, options, signal, false, async (verify) => {
+      const owner = this.owner(id);
+      const explicit = !!(options.operationId || options.taskId);
+      const previous = explicit && owner.sent?.find(([k]) => k === key);
+      if (!previous && (this.pending.has(key) || !await this.reserve(id))) return;
+      verify();
       const agent = await this.lookup(id);
-      this.assertSession(expected, signal);
+      verify();
       this.authorize(agent);
-      await this.adapter.send(id, prompt);
-      this.active.add(id);
-      return { accepted: true };
+      if (previous) {
+        if (previous[1] !== fingerprint) throw new Denied("操作 ID 已用于其他追加");
+        return { accepted: true };
+      }
+      this.pending.add(key);
+      try {
+        await this.adapter.send(id, prompt);
+        this.active.add(id);
+        if (explicit) {
+          const sent = (this.owners.get(id)?.sent ?? []).slice(-63);
+          sent.push([key, fingerprint]);
+          this.persist(id, { ...owner, sent });
+        }
+        return { accepted: true };
+      } finally {
+        this.pending.delete(key);
+      }
     });
   }
   private async read(id: string) {

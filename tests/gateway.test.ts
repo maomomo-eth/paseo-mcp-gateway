@@ -41,6 +41,7 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
         publicOrigin: origin,
       },
       maxConcurrentAgents: 1,
+      webFirst: false,
       projects: [
         {
           id: "test",
@@ -154,8 +155,13 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     }
   });
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 23);
+  assert.equal(new Set(tools.map(t => t.name)).size, tools.length);
   for (const name of [
+    "patch_preview",
+    "fs_read_batch",
+    "git_branch_list",
+    "git_review",
+    "context_pack",
     "git_worktree_list",
     "paseo_list_workspaces",
     "paseo_list_agents",
@@ -175,6 +181,64 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     return fail ? out : JSON.parse(out);
   }
   const pid = { projectId: "test" };
+  await t.test("十文件一次写入及增量续读", async () => {
+    const operations = Array.from({ length: 10 }, (_, i) =>
+      ({ action: "write", path: "batch-" + i, content: "hello" }));
+    await call("fs_batch_edit", { ...pid, operations });
+    const target = { ...pid, files: [{ path: "batch-0", length: 2 }] };
+    const [first] = await call("context_pack", { targets: [target] });
+    assert.equal(first.files[0].nextOffset, 2);
+    const [second] = await call("context_pack", { targets: [{ ...pid, files: [
+      { path: "batch-0", offset: 2 },
+      { path: "batch-1", knownHash: first.files[0].sha256 },
+    ] }] });
+    assert.equal(second.files[0].content, "llo");
+    assert.equal(second.files[1].unchanged, true);
+    for (const op of operations) {
+      assert.equal(fs.readFileSync(path.join(root, op.path), "utf8"), op.content);
+      fs.unlinkSync(path.join(root, op.path));
+    }
+  });
+  await t.test("网页优先：三项目六个隔离任务无需 Agent", async () => {
+    const original = store.config;
+    const projects = Array.from({ length: 3 }, (_, i) => {
+      const id = "parallel-" + i;
+      const rootPath = path.join(dir, id);
+      fs.mkdirSync(rootPath);
+      const local = (...args: string[]) =>
+        execFileSync("git", args, { cwd: rootPath, encoding: "utf8" });
+      local("init", "-b", "main");
+      local("-c", "user.name=test", "-c", "user.email=test@example.com",
+        "commit", "--allow-empty", "-m", "test");
+      return { id, rootPath, name: id,
+        permissions: { fsRead: true, fsWrite: true, gitRead: true, gitWrite: true,
+          allowWorktreeAccess: true } };
+    });
+    await gateway.update({ ...original, projects, webFirst: true });
+    try {
+      const scopes = await Promise.all(projects.map(async ({ id: projectId }) => {
+        const wt = await call("git_worktree_create", { projectId, branchName: "isolated" });
+        return [{ projectId, workspaceId: undefined }, { projectId, workspaceId: wt.workspaceId }];
+      }));
+      const jobs = await Promise.all(scopes.flat().map(async (target, i) => {
+        const { taskId } = await call("task_create", { ...target, goal: "test " + i });
+        const key = { projectId: target.projectId, taskId };
+        await call("fs_write_file", { ...key, path: "file", content: String(i) });
+        return key;
+      }));
+      const packs = await call("context_pack", {
+        targets: scopes.flat().map(s => ({ ...s, files: [{ path: "file" }] })),
+      });
+      assert.deepEqual(packs.map((p: { files: {content:string}[] }) => p.files[0].content),
+        ["0", "1", "2", "3", "4", "5"]);
+      await call("fs_write_file", { projectId: jobs[0].projectId, path: "file", content: "stale" }, true);
+      await call("project_run_check", { ...jobs[0], check: "test" }, true);
+      assert.equal((await adapter.listAgents()).length, 0);
+      for (const job of jobs) await call("task_close", job);
+    } finally {
+      await gateway.update(original);
+    }
+  });
   await t.test("文件、搜索、编辑、删除与黑名单", async () => {
     const a = { ...pid, path: "a.txt" };
     await call("fs_write_file", { ...a, content: "one\ntwo\ntwo" });
@@ -221,7 +285,8 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     git("add", ".env");
     assert.equal((await call("git_diff", { ...pid, staged: true })).diff, "");
     assert.match((await call("git_diff", pid)).diff, /v2/);
-    await call("git_commit", { ...pid, message: "second" });
+    await call("git_commit", { ...pid, message: "second" }, true);
+    await call("git_commit", { ...pid, message: "second", files: ["x"] });
     assert.equal(git("diff", "--cached", "--name-only").trim(), ".env");
     await call("git_push", pid, true);
     await call(
@@ -236,8 +301,11 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     git("worktree", "lock", "--reason", "private reason", linked);
     const { worktrees } = await call("git_worktree_list", pid);
     const head = git("rev-parse", "HEAD").trim();
+    assert.match(worktrees[0].workspaceId, /^wt_/);
+    assert.notEqual(worktrees[0].workspaceId, worktrees[1].workspaceId);
     assert.deepEqual(worktrees, [
       {
+        workspaceId: worktrees[0].workspaceId,
         path: root,
         head,
         branch: "dev",
@@ -248,6 +316,7 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
         prunable: false,
       },
       {
+        workspaceId: worktrees[1].workspaceId,
         path: linked,
         head,
         branch: null,
@@ -258,6 +327,26 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
         prunable: false,
       },
     ]);
+    const loc = { ...pid, workspaceId: worktrees[1].workspaceId, path: "x" };
+    await call("fs_read_file", loc, true);
+    const original = store.config;
+    await gateway.update({
+      ...original, webFirst: true,
+      projects: original.projects.map(p => ({
+        ...p, permissions: { ...p.permissions, allowWorktreeAccess: true },
+      })),
+    });
+    try {
+      const hidden = ["paseo_spawn_agent", "paseo_send_prompt"];
+      assert.ok(!(await client.listTools()).tools.some(t => hidden.includes(t.name)));
+      await call("paseo_spawn_agent", { ...pid, provider: "mock", prompt: "test" }, true);
+      await call("fs_write_file", { ...loc, content: "isolated" });
+      assert.equal((await call("fs_read_file", loc)).content, "isolated");
+      assert.equal((await call("fs_read_file", { ...pid, path: "x" })).content, "v2");
+      assert.match((await call("git_review", { ...pid, workspaceId: loc.workspaceId })).unstaged.diff, /isolated/);
+    } finally {
+      await gateway.update(original);
+    }
     const outside = root + "-other";
     fs.mkdirSync(outside);
     const link = path.join(root, "linked");
@@ -1056,6 +1145,7 @@ test("跨 HTTP 请求的 MCP notifications/cancelled、批次隔离与 OAuth 刷
           permissions: { allowAgentOrchestration: true },
         },
       ],
+      webFirst: false,
     }),
   );
 
@@ -1163,6 +1253,27 @@ test("跨 HTTP 请求的 MCP notifications/cancelled、批次隔离与 OAuth 刷
       if (timer) clearTimeout(timer);
     }
   };
+
+  const sameId = {
+    jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "paseo_list_providers", arguments: {} },
+  };
+  const pending = [];
+  const gates = [];
+  for (let i = 0; i < 2; i++) {
+    listGate = { entered: defer(), released: defer(), finished: defer() };
+    gates.push(listGate);
+    pending.push(postMcp(sameId));
+    await waitWithTimeout(listGate.entered.promise, "同号请求");
+  }
+  await postMcp({
+    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 },
+  });
+  for (const gate of gates) gate.released.resolve();
+  for (const result of await waitWithTimeout(Promise.all(pending), "同号收尾"))
+    assert.match(result.body, /"id":7/);
+  listGate = undefined;
+  listCompleted = 0;
 
   // 1. 不合规 Accept 头（HTTP 406）的取消通知不得提前取消目标请求；合规取消通知应取消目标且零写入。
   const req1 = postMcp(spawnCallPayload("req-cancel-1"));

@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import path from "node:path";
-import fs from "node:fs";
 import { z } from "zod";
 import { idSchema, type Permission } from "../../shared/types";
 import { Sandbox, Denied, existing } from "../sandbox";
+import { workspaceId } from "../workspaces";
 import type { Register } from "../mcp-server";
 
 const exec = promisify(execFile);
@@ -19,10 +20,12 @@ const names = (s: string) => s.split("\0").filter(Boolean);
 
 export function gitTools(add: Register, box: Sandbox) {
   function repository(id: string, perm: Permission) {
-    const cwd = box.validatePath(id, ".", perm);
-    const dot = path.join(cwd, ".git");
-    if (!existing(dot)?.isDirectory() || fs.realpathSync(dot) !== dot)
-      throw new Denied("项目必须是独立 Git 仓库根目录");
+    const { cwd, gitDir } = box.gitRepository(id, perm);
+    function check() {
+      const current = box.gitRepository(id, perm);
+      if (current.cwd !== cwd || current.gitDir !== gitDir)
+        throw new Denied("仓库已改变");
+    }
     function relative(name: string) {
       const abs = box.validatePath(id, name, perm);
       if (abs === cwd || existing(abs)?.isDirectory())
@@ -37,17 +40,15 @@ export function gitTools(add: Register, box: Sandbox) {
       }
     }
     async function git(...args: string[]) {
-      if (box.validatePath(id, ".", perm) !== cwd)
-        throw new Denied("项目已改变");
-      if (!existing(dot)?.isDirectory() || fs.realpathSync(dot) !== dot)
-        throw new Denied("仓库已改变");
+      check();
+      let result;
       try {
-        const { stdout } = await exec(
+        result = await exec(
           "git",
           [
             "--no-pager",
             "--literal-pathspecs",
-            "--git-dir=" + dot,
+            "--git-dir=" + gitDir,
             "--work-tree=" + cwd,
             "-c",
             "core.hooksPath=/dev/null",
@@ -69,17 +70,19 @@ export function gitTools(add: Register, box: Sandbox) {
               HOME: process.env.HOME,
               LANG: "C.UTF-8",
               GIT_TERMINAL_PROMPT: "0",
+              GIT_OPTIONAL_LOCKS: "0",
               GIT_ALLOW_PROTOCOL: "https:ssh",
               SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK,
             },
           },
         );
-        return stdout;
       } catch {
         throw new Denied("Git 操作失败，请检查仓库状态、参数和身份配置");
       }
+      check();
+      return result.stdout;
     }
-    return { git, relative, visible };
+    return { cwd, git, relative, visible };
   }
 
   add(
@@ -88,24 +91,25 @@ export function gitTools(add: Register, box: Sandbox) {
     base,
     async ({ projectId }) => {
       const { git } = repository(projectId, "gitRead");
-      const root = box.project(projectId, "gitRead").rootPath;
       const output = await git("worktree", "list", "--porcelain", "-z");
-      if (box.validatePath(projectId, ".", "gitRead") !== root)
-        throw new Denied("项目已改变");
       // -z 保留路径中的空格和换行；锁定与清理原因可能包含私人信息。
-      const visible = box.worktreeFilter(projectId);
+      const identify = box.worktreeFilter(projectId);
       const worktrees = output
         .split("\0\0")
         .filter(Boolean)
-        .map((record, i) => {
+        .flatMap((record, i) => {
           const fields = new Map(
             record.split("\0").map((line) => {
               const n = line.indexOf(" ");
               return n < 0 ? [line, ""] : [line.slice(0, n), line.slice(n + 1)];
             }),
           );
-          return {
-            path: fields.get("worktree") ?? "",
+          const dir = fields.get("worktree") ?? "";
+          const workspaceId = identify(dir);
+          if (!workspaceId) return [];
+          return [{
+            workspaceId,
+            path: dir,
             head: fields.get("HEAD") ?? null,
             branch: fields.get("branch")?.replace(/^refs\/heads\//, "") ?? null,
             main: i === 0,
@@ -113,15 +117,31 @@ export function gitTools(add: Register, box: Sandbox) {
             bare: fields.has("bare"),
             locked: fields.has("locked"),
             prunable: fields.has("prunable"),
-          };
-        })
-        .filter((w) => visible(w.path, w.prunable));
+          }];
+        });
       return { worktrees };
     },
   );
 
-  add("git_status", "查看当前分支和文件状态", base, async (a) => {
-    const { git, visible } = repository(a.projectId, "gitRead");
+  add(
+    "git_worktree_create",
+    "从主仓库创建新分支及独立工作树，目录由网关分配",
+    { ...base, branchName: ref, fromRef: ref.optional() },
+    async ({ projectId, branchName, fromRef }) => {
+      const { cwd, git } = repository(projectId, "gitWrite");
+      const dir = path.join(path.dirname(cwd), "paseo-wt-" + randomUUID());
+      box.worktreeDestination(projectId, dir);
+      await git("check-ref-format", "--branch", branchName);
+      box.worktreeDestination(projectId, dir);
+      await git("worktree", "add", "-b", branchName, "--", dir, fromRef ?? "HEAD");
+      const id = workspaceId(projectId, cwd, dir);
+      box.inWorkspace(projectId, id, () => box.gitRepository(projectId, "gitWrite"));
+      return { workspaceId: id, path: dir, branch: branchName };
+    },
+  );
+
+  type Repository = ReturnType<typeof repository>;
+  async function status({ git, visible }: Repository) {
     const lines = names(
       await git(
         "status",
@@ -147,27 +167,62 @@ export function gitTools(add: Register, box: Sandbox) {
       }
     }
     return { branch, staged, unstaged, untracked };
-  });
+  }
+  add("git_status", "查看当前分支和文件状态", base, (a) =>
+    status(repository(a.projectId, "gitRead")),
+  );
+  async function changes(
+    { git, relative, visible }: Repository,
+    revisions: string[],
+    input?: string,
+  ) {
+    const args = [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--ignore-submodules=all",
+      ...revisions,
+    ];
+    const requested = input ? [relative(input)] : [];
+    const changed = names(
+      await git(...args, "--name-only", "-z", "--", ...requested),
+    );
+    // 两个版本间文件和目录可能同名，传入祖先路径会连带输出被过滤的子项。
+    const leaves = new Set(changed);
+    for (const name of changed) {
+      for (let i = name.indexOf("/"); i >= 0; i = name.indexOf("/", i + 1))
+        leaves.delete(name.slice(0, i));
+    }
+    const paths = [...leaves].filter(
+      (name) => (!input || requested[0] === name) && visible(name),
+    );
+    if (!paths.length) return { diff: "", truncated: false };
+    const diff = await git(...args, "--", ...paths);
+    return { diff: diff.slice(0, 64000), truncated: diff.length > 64000 };
+  }
   add(
     "git_diff",
     "查看已暂存或未暂存差异",
     { ...base, staged: z.boolean().default(false), path: file.optional() },
-    async (a) => {
-      const { git, relative, visible } = repository(a.projectId, "gitRead");
-      const args = [
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--ignore-submodules=all",
-        ...(a.staged ? ["--cached"] : []),
-      ];
-      const files = a.path
-        ? [relative(a.path)]
-        : names(await git(...args, "--name-only", "-z", "--")).filter(visible);
-      if (!files.length) return { diff: "" };
-      const diff = await git(...args, "--", ...files);
-      return { diff: diff.slice(0, 64000), truncated: diff.length > 64000 };
+    (a) => changes(
+      repository(a.projectId, "gitRead"),
+      a.staged ? ["--cached"] : [],
+      a.path,
+    ),
+  );
+  add(
+    "git_review",
+    "汇总状态、暂存和未暂存差异，可选比较基准分支以来的提交",
+    { ...base, baseRef: ref.optional() },
+    async ({ projectId, baseRef }) => {
+      const repo = repository(projectId, "gitRead");
+      return {
+        status: await status(repo),
+        staged: await changes(repo, ["--cached"]),
+        unstaged: await changes(repo, []),
+        ...(baseRef ? { committed: await changes(repo, [baseRef + "...HEAD"]) } : {}),
+      };
     },
   );
   add(
@@ -181,6 +236,15 @@ export function gitTools(add: Register, box: Sandbox) {
       };
     },
   );
+  async function listBranches({ git }: Repository) {
+    const output = await git(
+      "branch", "--list", "--format=%(HEAD) %(refname:short)",
+    );
+    return { branches: output.split("\n").filter(Boolean) };
+  }
+  add("git_branch_list", "只读列出本地分支", base, (a) =>
+    listBranches(repository(a.projectId, "gitRead")),
+  );
   add(
     "git_branch",
     "列出、创建或切换本地分支",
@@ -191,18 +255,9 @@ export function gitTools(add: Register, box: Sandbox) {
       fromRef: ref.optional(),
     },
     async (a) => {
-      const { git, relative } = repository(
-        a.projectId,
-        a.action === "list" ? "gitRead" : "gitWrite",
-      );
       if (a.action === "list")
-        return {
-          branches: (
-            await git("branch", "--list", "--format=%(HEAD) %(refname:short)")
-          )
-            .trimEnd()
-            .split("\n"),
-        };
+        return listBranches(repository(a.projectId, "gitRead"));
+      const { git, relative } = repository(a.projectId, "gitWrite");
       if (!a.branchName) throw new Denied("缺少 branchName");
       await git("check-ref-format", "--branch", a.branchName);
       if (a.action === "create")
@@ -234,43 +289,44 @@ export function gitTools(add: Register, box: Sandbox) {
     },
   );
   const files = z.array(file).min(1).max(200);
+  async function stage(repo: Repository, files: string[]) {
+    const { git, relative, cwd } = repo;
+    const paths = [...new Set(files.map(relative))];
+    // 即便使用 literal pathspec，已删除的目录仍会匹配索引和 HEAD 中的子树。
+    const indexed = names(
+      await git("ls-files", "--cached", "-z", "--", ...paths),
+    );
+    const staged = names(
+      await git("diff", "--cached", "--name-only", "--no-renames", "-z", "--", ...paths),
+    );
+    if ([...indexed, ...staged].some((name) => !paths.includes(name)))
+      throw new Denied("需要逐个指定文件");
+    const toStage = paths.filter(
+      (name) => existing(path.join(cwd, name)) ||
+        indexed.includes(name) ||
+        !staged.includes(name),
+    );
+    if (toStage.length) await git("add", "--", ...toStage.map(relative));
+    return paths;
+  }
   add("git_add", "暂存指定文件", { ...base, files }, async (a) => {
-    const { git, relative } = repository(a.projectId, "gitWrite");
-    const paths = a.files.map(relative);
-    await git("add", "--", ...paths);
-    return { staged: paths };
+    return { staged: await stage(repository(a.projectId, "gitWrite"), a.files) };
   });
   add(
     "git_commit",
-    "仅提交指定文件，默认提交允许的已跟踪改动",
+    "仅提交显式指定的文件",
     {
       ...base,
       message: z.string().trim().min(1).max(4096),
-      files: files.optional(),
+      files,
     },
     async (a) => {
-      const { git, relative, visible } = repository(a.projectId, "gitWrite");
-      let paths = a.files?.map(relative);
-      if (!paths) {
-        const args = [
-          "--name-only",
-          "--no-renames",
-          "-z",
-          "--ignore-submodules=all",
-          "--",
-        ];
-        paths = [
-          ...new Set(
-            names(await git("diff", ...args)).concat(
-              names(await git("diff", "--cached", ...args)),
-            ),
-          ),
-        ].filter(visible);
-      }
-      if (!paths.length) throw new Denied("没有允许提交的改动");
-      await git("add", "--", ...paths);
-      await git("commit", "--only", "-m", a.message, "--", ...paths);
-      return { commit: (await git("rev-parse", "HEAD")).trim() };
+      const repo = repository(a.projectId, "gitWrite");
+      const paths = await stage(repo, a.files);
+      await repo.git(
+        "commit", "--only", "-m", a.message, "--", ...paths.map(repo.relative),
+      );
+      return { commit: (await repo.git("rev-parse", "HEAD")).trim() };
     },
   );
   add(

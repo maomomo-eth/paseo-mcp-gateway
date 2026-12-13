@@ -24,6 +24,10 @@ import { GeminiOAuth } from "./gemini-oauth";
 import { GostRelay } from "./gost-relay";
 import { fsTools } from "./tools/fs-tools";
 import { gitTools } from "./tools/git-tools";
+import { contextTools } from "./tools/context-tools";
+import { batchTools } from "./tools/batch-tools";
+import { Tasks } from "./tasks";
+import { Checks } from "./checks";
 
 export type Register = <S extends z.ZodRawShape>(
   name: string,
@@ -37,14 +41,23 @@ type TrackRequest = (
   signal: AbortSignal,
 ) => { signal: AbortSignal; cleanup: () => void };
 
-function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
+function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, checks: Checks) {
+  const writers = new Set<string>();
+  const allowed = (name: string) =>
+    !box.config().webFirst ||
+    (name !== "paseo_spawn_agent" && name !== "paseo_send_prompt");
   const tools: Tool[] = [];
   const actions = new Map<
     string,
     (input: unknown, signal: AbortSignal) => unknown
   >();
   const add: Register = (name, description, shape, fn) => {
-    const schema = z.strictObject(shape);
+    const scoped = /^(fs_|git_|patch_preview$|apply_patch$|apply_and_verify$|project_run_check$|check_status$|check_cancel$)/.test(name);
+    const fields = scoped ? {
+      workspaceId: idSchema.optional().describe("git_worktree_list 返回的工作树 ID"),
+      taskId: idSchema.optional().describe("继续已有任务时传入，自动定位工作树"),
+    } : {};
+    const schema = z.strictObject({ ...shape, ...fields });
     const inputSchema = z.toJSONSchema(schema, {
       io: "input",
       target: "draft-7",
@@ -54,6 +67,14 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       "fs_read_file",
       "fs_list_dir",
       "fs_search",
+      "fs_read_batch",
+      "patch_preview",
+      "context_pack",
+      "git_review",
+      "git_branch_list",
+      "task_resume",
+      "task_board",
+      "check_status",
       "git_diff",
       "git_log",
       "git_status",
@@ -68,9 +89,15 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       name,
       description,
       inputSchema,
-      annotations: { readOnlyHint, destructiveHint: !readOnlyHint },
+      annotations: {
+        readOnlyHint,
+        destructiveHint: !readOnlyHint,
+        idempotentHint: readOnlyHint,
+        openWorldHint: name.startsWith("paseo_") || name === "git_push",
+      },
     });
     actions.set(name, (input, signal) => {
+      if (!allowed(name)) throw new Denied("网页优先模式已关闭 Agent 调度");
       const args = schema.safeParse(input);
       if (!args.success) {
         const field = args.error.issues[0]?.path.join(".");
@@ -78,11 +105,35 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
           field ? "参数无效：" + field : "参数无效或包含未知字段",
         );
       }
-      return fn(args.data, signal);
+      if (signal.aborted) throw new Denied("请求已取消");
+      const run = () => fn(args.data as Parameters<typeof fn>[0], signal);
+      if (!scoped) return run();
+      const { projectId, workspaceId, taskId } = args.data as {
+        projectId: string; workspaceId?: string; taskId?: string;
+      };
+      const target = tasks.resolve(projectId, taskId, workspaceId);
+      return box.inWorkspace(projectId, target, async () => {
+        if (readOnlyHint || name === "check_cancel") return run();
+        const root = box.workspaceRoot(projectId);
+        if (writers.has(root)) throw new Denied("工作区正在写入，请稍后重试");
+        tasks.claim(projectId, root, taskId);
+        writers.add(root);
+        try {
+          return await run();
+        } finally {
+          writers.delete(root);
+        }
+      });
     });
   };
   fsTools(add, box);
+  batchTools(add, box);
+  tasks.register(add);
+  checks.register(add);
   gitTools(add, box);
+  contextTools(add, box, (name, input, signal) =>
+    actions.get(name)!(input, signal),
+  );
   agentTools(add, bridge);
   return (track: TrackRequest) => {
     const publicOrigin = box.config().server.publicOrigin;
@@ -105,7 +156,9 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       },
       { capabilities: { tools: {} } },
     );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: tools.filter(t => allowed(t.name)),
+    }));
     server.setRequestHandler(
       CallToolRequestSchema,
       async ({ params }, { signal, requestId }) => {
@@ -119,9 +172,11 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
             ? bridge.projectOf(args.agentId)
             : undefined);
         let error: string | undefined;
+        let result: unknown;
         try {
           if (!action) throw new Denied("未知工具");
-          const text = JSON.stringify(await action(args, tracked.signal));
+          result = await action(args, tracked.signal);
+          const text = JSON.stringify(result);
           if (text.length > 512000)
             throw new Denied("返回内容过大，请缩小范围");
           return { content: [{ type: "text", text }] };
@@ -135,6 +190,14 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
           return { isError: true, content: [{ type: "text", text: error }] };
         } finally {
           tracked.cleanup();
+          if (typeof args.taskId === "string" && action && !params.name.startsWith("task_")) {
+            try {
+              tasks.record(args.taskId, params.name, args, !error, result);
+            } catch {
+              // 统计落盘失败不能让已完成的写入被客户端重试。
+              error ??= "任务统计保存失败";
+            }
+          }
           const summary = Object.keys(args)
             .filter((k) => /^[a-zA-Z]{1,24}$/.test(k))
             .slice(0, 10)
@@ -155,15 +218,16 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
   };
 }
 
+type Cancel = (reason?: string, closeServer?: boolean, notifySdk?: boolean) => void;
 export class Gateway {
+  readonly tasks: Tasks;
+  readonly checks: Checks;
+  readonly bridge: Bridge;
   readonly audit: Audit;
   readonly relay: GostRelay;
   private proxy?: ReturnType<typeof createServer>;
   private oauth?: GeminiOAuth;
-  private inflight = new Map<
-    string,
-    (reason?: string, closeServer?: boolean) => void
-  >();
+  private inflight = new Map<string, Set<Cancel>>();
   private makeServer: ReturnType<typeof catalog>;
   private pending = Promise.resolve();
   private stopped = false;
@@ -176,16 +240,16 @@ export class Gateway {
       : undefined;
   }
   private cancelAllInflight(reason = "unauthorized") {
-    for (const cancel of Array.from(this.inflight.values()))
-      cancel(reason, true);
+    for (const group of this.inflight.values())
+      for (const cancel of group) cancel(reason, true);
     this.inflight.clear();
   }
   private cancelSessionInflight(sessionKey: string, reason = "unauthorized") {
     const prefix = sessionKey + ":";
-    for (const [key, cancel] of Array.from(this.inflight)) {
+    for (const [key, group] of this.inflight) {
       if (key.startsWith(prefix)) {
         this.inflight.delete(key);
-        cancel(reason, true);
+        for (const cancel of group) cancel(reason, true);
       }
     }
   }
@@ -195,11 +259,9 @@ export class Gateway {
     reason = "cancelled",
   ) {
     const key = this.cancelKey(sessionKey, requestId);
-    const cancel = this.inflight.get(key);
-    if (cancel) {
-      this.inflight.delete(key);
-      cancel(reason, false);
-    }
+    // 不同聊天可以共享授权并独立分配 ID。跨请求取消必须唯一命中。
+    const group = this.inflight.get(key);
+    if (group?.size === 1) for (const cancel of group) cancel(reason, false);
   }
   constructor(
     readonly store: Store,
@@ -208,11 +270,10 @@ export class Gateway {
     const box = new Sandbox(() => store.config, store.dir);
     this.audit = new Audit(store.dir);
     this.relay = new GostRelay(store.dir);
-    this.makeServer = catalog(
-      box,
-      new Bridge(box, adapter, () => this.currentSessionKey()),
-      this.audit,
-    );
+    this.tasks = new Tasks(box);
+    this.checks = new Checks(box);
+    this.bridge = new Bridge(box, adapter, () => this.currentSessionKey(), this.tasks);
+    this.makeServer = catalog(box, this.bridge, this.audit, this.tasks, this.checks);
   }
   state() {
     return {
@@ -310,6 +371,7 @@ export class Gateway {
   }
   stop() {
     this.stopped = true;
+    this.checks.stop();
     this.cancelAllInflight();
     return this.enqueue(async () => {
       await this.relay.stop();
@@ -404,7 +466,8 @@ export class Gateway {
       toolControllers.delete(requestId);
       if (sessionKey && cancel) {
         const key = this.cancelKey(sessionKey, requestId);
-        if (this.inflight.get(key) === cancel) this.inflight.delete(key);
+        const group = this.inflight.get(key);
+        if (group?.delete(cancel) && !group.size) this.inflight.delete(key);
       }
     };
     const registerRequest = (requestId: string | number) => {
@@ -434,8 +497,9 @@ export class Gateway {
       };
       batchCancels.set(requestId, cancel);
       if (key) {
-        this.inflight.get(key)?.("replaced", false);
-        this.inflight.set(key, cancel);
+        const group = this.inflight.get(key) ?? new Set<Cancel>();
+        group.add(cancel);
+        this.inflight.set(key, group);
       }
       if (!sessionKey || this.currentSessionKey() !== sessionKey) {
         cancel("unauthorized", true, true);

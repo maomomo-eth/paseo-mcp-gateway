@@ -1,6 +1,6 @@
 # Paseo MCP Gateway
 
-通过 HTTPS 和 OAuth 将选定目录、Git 仓库和 Paseo 任务连接到 Gemini 网页版。仅提供 OAuth MCP 入口，默认由 HTTPS 反代转发至 `127.0.0.1:6769/mcp`。初始项目列表为空，新项目的七项权限均关闭。
+通过 HTTPS 和 OAuth 将选定目录、Git 仓库和 Paseo 任务连接到 Gemini 网页版。仅提供 OAuth MCP 入口，默认由 HTTPS 反代转发至 `127.0.0.1:6769/mcp`。初始项目列表为空，新项目的权限均关闭。
 
 ## 本地构建与测试
 
@@ -28,7 +28,7 @@ paseo plugin ls
 
 状态应为 `running`。打开设置中的插件页面，进入 MCP Gateway，在“授权项目”中点击“添加项目”。按名称或路径搜索当前主机已登记的 Paseo 项目，核对根目录后选中。名称和项目根目录会自动填入，不使用工作区或 worktree 路径。也可选择“手动填写”，输入名称和真实绝对路径。
 
-选中项目只会创建草稿，七项权限默认关闭。按需开启权限，点击“保存”后授权才生效。候选列表仅在管理面板中读取，不通过 MCP 对外提供。已添加的目录不会重复列出，保存时服务端仍会校验真实路径并拒绝重复或重叠的目录。
+选中项目只会创建草稿，所有权限默认关闭。按需开启权限，点击“保存”后授权才生效。候选列表仅在管理面板中读取，不通过 MCP 对外提供。已添加的目录不会重复列出，保存时服务端仍会校验真实路径并拒绝重复或重叠的目录。
 
 “授权项目”置顶并默认展开。点击分组标题可展开或收起“Gemini 与网关”“GOST Relay”“配置备份”和“最近调用”。收起 GOST 不会停止隧道，标题仍显示连接状态。
 
@@ -113,6 +113,22 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 
 本机 `config.json` 中保存访问令牌和刷新令牌的 SHA-256 摘要，以及验证客户端所需的注册信息（包括客户端密钥）。不要将这个私有文件当作可分享的备份。管理面板的导出不会包含这些信息。
 
+## 网页优先工作流
+
+默认开启网页优先模式（`webFirst`），包括未配置此字段的旧版本。此时网页不能创建 Agent 或追加指令。确需持续自主操作时，在管理面板核对任务目标、摘要和模型后手动委派。授权不足或检查失败不会自动派单。
+
+1. 通过 `list_allowed_projects` 选择项目。多个聊天同时修改同一仓库时，使用 `git_worktree_create` 为每个写任务开独立工作树，无需启动 Agent。
+2. 用 `task_create` 指定项目、目标和可选工作树。后续调用传入 `projectId` 和 `taskId`，由网关定位目录。文件工具使用的 `workspaceId` 来自 `git_worktree_list`，不是宿主的工作区编号。
+3. 用 `context_pack` 跨项目读取，已缓存完整文件可传 `knownHash`，长文件用 `nextOffset` 续读。用 `fs_read_batch` 按行选取多个文件。
+4. 用 `fs_batch_edit` 集中提交多处编辑，已有文件建议传 `expectedHash`。统一差异补丁可先调用 `patch_preview`，再用 `apply_patch`。批量工具会预检，写入异常时尝试恢复，不能保证进程崩溃时回滚。一次工具调用不保证客户端只弹一次确认。
+5. 用 `task_update` 保留简短摘要，换聊天后用 `task_board`、`task_resume` 接续。目标和摘要在本机持久保存，不要填入凭据。用 `task_close` 释放租约，不会删除工作树或提交代码。未传任务编号的写操作只在调用期间互斥。
+
+### 隔离验证
+
+单独开启项目的读取和隔离验证权限，配置本机可信的 Linux Docker 镜像。镜像需有 `/bin/sh`、`cp`、Node.js、npm 及预装的项目依赖（例如放在 `/node_modules`）。容器禁网、非特权运行，从只读源码副本复制到临时工作目录，不挂载真实项目、Git 元数据或本机依赖。没有可用镜像时不会回退到宿主执行。
+
+`project_run_check` 运行固定的 npm 脚本（`test`、`typecheck`、`lint` 或 `build`），可设 `background` 后台执行。`apply_and_verify` 一次修改并验证，默认失败回滚。每次新操作使用独立的 `operationId`，断线或刷新授权后先用 `check_status` 查询原回执，不要直接重复写入。`check_cancel` 可取消检查。
+
 ## 工具与权限
 
 | 权限 | 工具与限制 |
@@ -121,8 +137,10 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 | `fsRead` | `fs_list_dir`、`fs_read_file`、`fs_search`，支持行范围、简单通配符及 RE2 正则 |
 | `fsWrite` | `fs_write_file` 新建或覆盖，`fs_edit_file` 只替换唯一匹配 |
 | `fsDelete` | `fs_delete_file` 先备份至 `.trash/<时间戳>/<项目 ID>/`，`fs_move_file` 还需要写权限 |
-| `gitRead` | `git_status`、`git_diff`、`git_log`、`git_worktree_list`、`git_branch` 列表 |
-| `gitWrite` | `git_branch` 创建或切换、`git_add`、`git_commit`，未指定文件时提交允许的已跟踪变更 |
+| `gitRead` | `git_status`、`git_diff`、`git_log`、`git_worktree_list`、`git_branch_list`、`git_review` |
+| `gitWrite` | `git_branch` 创建或切换、`git_add`、`git_commit`，提交必须列出具体文件 |
+| `allowWorktreeAccess` | 允许定位已核验工作树，仍需各项操作权限 |
+| `runChecks` | 允许执行项目隔离验证，还需要读取权限 |
 | `gitPush` | `git_push` 仅推送到已有远端的同名分支，不提供强推或重置工具 |
 | `allowAgentOrchestration` | `paseo_list_workspaces`、`paseo_list_agents`、`paseo_spawn_agent`、`paseo_send_prompt`、`paseo_get_agent_status`、`paseo_wait_agent` |
 
@@ -149,6 +167,6 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 
 - 使用专门的系统账户和受信任的独立仓库。禁止项目重叠、符号链接、硬链接文件及特殊文件。内置拒绝规则包括 `**/.env*`、`**/*.pem`、`**/*.key`、`**/.git/config` 和 `**/node_modules/**`，同时禁止直接访问整个 Git 元数据目录。自定义规则只能追加。
 - 文件工具按 UTF-8 处理，读写上限为 2 MiB，读取最多返回 64000 个字符。搜索最多扫描 5000 个条目和 16 MiB 内容。路径检查不能消除其他本地进程并发替换目录带来的竞态，不要授权其他不可信用户可写的目录。
-- Git 权限独立于文件权限。仅支持根目录中有独立 `.git` 目录的仓库。分支切换会修改工作区，推送可能包含历史中的敏感数据。拒绝规则不能清洗提交历史，也不能隔离本地 Git 配置或过滤器。
+- Git 权限独立于文件权限。项目根目录必须有独立的 `.git` 目录，关联工作树需通过双向核验。分支切换会修改工作区，推送可能包含历史中的敏感数据。拒绝规则不能清洗提交历史，也不能隔离本地 Git 配置或过滤器。
 - Agent 调度是独立的高权限委托，不是受文件工具限制的进程沙箱。真实模型的读写、命令和联网权限取决于 Provider 与宿主策略。仅向可信客户端开放，优先使用隔离环境。撤销授权不会中止已经提交给宿主的工作。
 - 参考 [Paseo 插件接口](https://paseo.sh/docs/plugins/reference) 和 [Gemini 网页版自定义应用说明](https://support.google.com/gemini/answer/17209137?hl=en)。
