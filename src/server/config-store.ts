@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { z } from "zod";
 import {
   configSchema,
   relayPasswords,
@@ -14,6 +15,47 @@ import {
   validateRelay,
 } from "./relay-profile";
 import { Denied, inside, matches } from "./sandbox";
+
+// 与公开配置分开校验。只保存已配对的客户端，不保留注册请求、配对码或授权码。
+const sessionSchema = z.strictObject({
+  origin: z.string(),
+  port: z.int(),
+  client: z.strictObject({
+    client_id: z.uuid(),
+    client_secret: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
+    client_secret_expires_at: z.int().optional(),
+    redirect_uris: z
+      .array(
+        z
+          .string()
+          .regex(
+            /^https:\/\/oauth-redirect\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/,
+          ),
+      )
+      .min(1)
+      .max(8),
+  }),
+  accessHash: z.hash("sha256"),
+  refreshHash: z.hash("sha256"),
+  expiresAt: z.int(),
+  refreshUntil: z.int(),
+});
+export type OAuthSession = z.infer<typeof sessionSchema>;
+
+function activeSession(session: OAuthSession | undefined, { server }: Config) {
+  return session &&
+    server.enabled &&
+    session.origin === server.publicOrigin &&
+    session.port === server.proxyPort &&
+    session.refreshUntil > Date.now() / 1000 &&
+    (!session.client.client_secret_expires_at ||
+      session.client.client_secret_expires_at > Date.now() / 1000)
+    ? session
+    : undefined;
+}
 
 export const token = () => randomBytes(32).toString("base64url");
 export function atomic(file: string, data: unknown) {
@@ -29,6 +71,7 @@ export class Store {
   readonly dir: string;
   private file: string;
   private passwords: RelayPasswords = {};
+  private session?: OAuthSession;
   config: Config;
   constructor(dir: string) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -43,6 +86,9 @@ export class Store {
     delete saved.server.authToken;
     this.passwords = relayPasswords.parse(saved.relaySecrets ?? {});
     delete saved.relaySecrets;
+    const restored = sessionSchema.safeParse(saved.oauthSession);
+    if (restored.success) this.session = restored.data;
+    delete saved.oauthSession;
     if (!saved.relay && saved.server.gostSource) {
       const shared = saved.server.gostSource === "local-files-mcp";
       const imported = importRelay(this.dir, shared);
@@ -99,7 +145,28 @@ export class Store {
       this.passwords,
       input,
     );
-    atomic(this.file, { ...next, relaySecrets: passwords });
+    // 切换入口、停用或撤销时，与配置一起原子更新，防止重启后恢复旧授权。
+    this.write(next, passwords, activeSession(this.session, next));
+  }
+  getSession() {
+    return activeSession(this.session, this.config);
+  }
+  saveSession(session?: OAuthSession) {
+    if (session && !activeSession(sessionSchema.parse(session), this.config))
+      throw new Denied("授权已过期或入口已变化");
+    this.write(this.config, this.passwords, session);
+  }
+  private write(
+    next: Config,
+    passwords: RelayPasswords,
+    session?: OAuthSession,
+  ) {
+    atomic(this.file, {
+      ...next,
+      relaySecrets: passwords,
+      oauthSession: session,
+    });
+    this.session = session;
     this.passwords = passwords;
     this.config = next;
   }

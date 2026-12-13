@@ -10,6 +10,7 @@ import { Store } from "../src/server/config-store";
 import { Gateway } from "../src/server/mcp-server";
 import { MockAdapter } from "../src/server/paseo-bridge";
 import { randomBytes } from "node:crypto";
+import { serializeBackup } from "../src/client/backup";
 
 test("Relay 独立持久化、密码保留、替换与换址保护", async (t) => {
   const dir = fs.mkdtempSync(path.resolve(".integration-"));
@@ -38,6 +39,14 @@ test("Relay 独立持久化、密码保留、替换与换址保护", async (t) =
   assert.equal(gateway.state().config.relay.socks.hasPassword, true);
   assert.ok(!JSON.stringify(gateway.state()).includes(password));
   assert.ok(!JSON.stringify(gateway.state()).includes(socks));
+  const backup = serializeBackup(gateway.state().config);
+  for (const secret of [password, socks, "relaySecrets", "oauthSession"])
+    assert.ok(!backup.includes(secret));
+  const restored = store.validate(JSON.parse(backup));
+  assert.equal(restored.relay.host, input.relay.host);
+  assert.equal(restored.relay.hasPassword, false);
+  assert.equal(restored.relay.socks.hasPassword, false);
+  assert.equal(gateway.state().config.relay.hasPassword, true);
   await gateway.update(reopened.config, { relay: "", socks: "" });
   assert.ok(reopened.relayPayload().includes(password));
   assert.ok(reopened.relayPayload().includes(socks));

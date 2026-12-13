@@ -17,6 +17,7 @@ export function oauthClient(port: number, gateway: Gateway) {
       body: string;
       location?: string;
       challenge?: string;
+      referrerPolicy?: string | string[];
     }>((resolve, reject) => {
       const form = data instanceof URLSearchParams;
       const req = request(
@@ -46,6 +47,7 @@ export function oauthClient(port: number, gateway: Gateway) {
                 body,
                 location: res.headers.location,
                 challenge: res.headers["www-authenticate"],
+                referrerPolicy: res.headers["referrer-policy"],
               }),
             );
         },
@@ -73,26 +75,42 @@ export function oauthClient(port: number, gateway: Gateway) {
       client_id,
       redirect_uri,
       resource,
-      state: "example-state",
+      state: 'example-state&next="test"',
       response_type: "code",
       code_challenge_method: "S256",
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
     });
     const auth = await send("/authorize?" + query);
     assert.equal(auth.status, 200);
+    assert.equal(auth.referrerPolicy, "strict-origin");
     const ticket = auth.body.match(/name="ticket" value="([^"]+)"/)?.[1];
     assert.ok(ticket);
-    const approve = (code: string) =>
+    const approve = (code: string, source = origin) =>
       send("/approve", new URLSearchParams({ ticket, code }), {
-        Origin: origin,
+        Origin: source,
       });
     assert.equal((await approve("invalid")).status, 403);
     const pair = gateway.pair();
+    for (const source of [
+      "null",
+      "https://example.org",
+      "https://gemini.google.com",
+    ]) {
+      const denied = await approve(pair.code, source);
+      assert.equal(denied.status, 403);
+      assert.equal(denied.location, undefined);
+    }
     const approved = await approve(pair.code);
-    assert.equal(approved.status, 303);
+    assert.equal(approved.status, 200);
+    assert.equal(approved.location, undefined);
+    assert.equal(approved.referrerPolicy, "no-referrer");
     assert.equal((await approve(pair.code)).status, 403);
-    const cb = new URL(approved.location!);
-    assert.equal(cb.searchParams.get("state"), "example-state");
+    const href = approved.body.match(/http-equiv="refresh" content="0;url=([^"]+)"/)?.[1];
+    assert.ok(href);
+    assert.ok(approved.body.includes(`<a href="${href}" rel="noreferrer">`));
+    const cb = new URL(href.replaceAll("&amp;", "&"));
+    assert.equal(cb.origin + cb.pathname, redirect_uri);
+    assert.equal(cb.searchParams.get("state"), query.get("state"));
     const code = cb.searchParams.get("code")!;
     const exchange = (code_verifier: string) =>
       send(

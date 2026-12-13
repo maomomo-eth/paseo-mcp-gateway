@@ -1,5 +1,5 @@
 import express, { type RequestHandler, type Response } from "express";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type {
   OAuthClientInformationFull as Client,
   OAuthTokenRevocationRequest,
@@ -20,20 +20,15 @@ import {
   mcpAuthRouter,
   getOAuthProtectedResourceMetadataUrl,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
-import { token } from "./config-store";
+import { token, type Store } from "./config-store";
 
 type Grant = {
   clientId: string;
   params: AuthorizationParams;
   expiresAt: number;
 };
-type Session = {
-  clientId: string;
-  access: string;
-  refresh: string;
-  expiresAt: number;
-  refreshUntil: number;
-};
+const digest = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
 const googleRedirect =
   /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/;
 const now = () => Math.floor(Date.now() / 1000);
@@ -52,17 +47,26 @@ export class GeminiOAuth implements OAuthServerProvider {
   private pending = new Map<string, Grant>();
   private codes = new Map<string, Grant>();
   private pairing?: { code: string; expiresAt: number };
-  private session?: Session;
   private resource: URL;
-  constructor(readonly origin: string) {
+  constructor(
+    readonly origin: string,
+    private readonly store: Store,
+  ) {
     this.resource = new URL("/mcp", origin);
+  }
+  restoreClient() {
+    const session = this.store.getSession();
+    if (session) this.clients.set(session.client.client_id, session.client);
   }
   pair() {
     this.pairing = { code: token(), expiresAt: Date.now() + 300000 };
     return this.pairing;
   }
   revoke() {
-    this.session = undefined;
+    this.store.saveSession();
+    this.clearPending();
+  }
+  clearPending() {
     this.pairing = undefined;
     this.pending.clear();
     this.codes.clear();
@@ -77,21 +81,19 @@ export class GeminiOAuth implements OAuthServerProvider {
           (uri) => googleRedirect.test(uri) && new URL(uri).href === uri,
         )
       )
-        throw new InvalidClientMetadataError(
-          "Invalid Google redirect URI",
-        );
+        throw new InvalidClientMetadataError("Invalid Google redirect URI");
       // Gemini 批量提交正式、沙箱和测试地址；仅登记可接收授权码的正式地址。
       const redirects = info.redirect_uris.filter(
-        (uri) => new URL(uri).hostname === "oauth-redirect.googleusercontent.com",
+        (uri) =>
+          new URL(uri).hostname === "oauth-redirect.googleusercontent.com",
       );
       if (!redirects.length)
         throw new InvalidClientMetadataError(
           "Google production redirect URI required",
         );
       if (this.clients.size >= 100) {
-        const oldest = [...this.clients.keys()].find(
-          (k) => k !== this.session?.clientId,
-        );
+        const active = this.store.getSession()?.client.client_id;
+        const oldest = [...this.clients.keys()].find((k) => k !== active);
         if (oldest) this.clients.delete(oldest);
       }
       const client = {
@@ -123,20 +125,29 @@ export class GeminiOAuth implements OAuthServerProvider {
       params,
       expiresAt: now() + 300,
     });
+    // no-referrer 会让浏览器提交表单时发送 Origin: null。只传来源，不传授权查询参数。
+    res.set("Referrer-Policy", "strict-origin");
+    const nonce = token();
     res.set(
       "Content-Security-Policy",
-      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://oauth-redirect.googleusercontent.com",
+      `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
-    res
-      .type("html")
-      .send(
-        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paseo 授权</title>' +
-          "<style>body{color-scheme:light dark;background:Canvas;color:CanvasText;max-width:28rem;margin:10vh auto;padding:1.5rem;font:16px/1.6 system-ui}input,button{display:block;font:inherit;padding:.7rem;border-radius:6px;margin:1rem 0;width:100%;box-sizing:border-box}button{background:#116956;color:white;border:none;cursor:pointer}</style>" +
-          "<main><strong>Paseo MCP Gateway</strong><h1>授权 Gemini 访问项目</h1><p>此连接可使用网关已授权的文件、Git 和 Agent 权限，包括以后新增的授权。仅在你本人刚从 Gemini 发起连接时继续。</p>" +
-          '<form action="/approve" method="post"><input type="hidden" name="ticket" value="' +
-          ticket +
-          '"><label>Paseo 一次性配对码<input type="password" name="code" required autocomplete="off" maxlength="43"></label><button>同意并连接</button></form></main></html>',
-      );
+    res.type("html").send(
+      '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paseo 授权</title>' +
+        "<style>body{color-scheme:light dark;background:Canvas;color:CanvasText;max-width:28rem;margin:10vh auto;padding:1.5rem;font:16px/1.6 system-ui}input,button{display:block;font:inherit;padding:.7rem;border-radius:6px;margin:1rem 0;width:100%;box-sizing:border-box}button{background:#116956;color:white;border:none;cursor:pointer}</style>" +
+        "<main><strong>Paseo MCP Gateway</strong><h1>授权 Gemini 访问项目</h1><p>此连接可使用网关已授权的文件、Git 和 Agent 权限，包括以后新增的授权。仅在你本人刚从 Gemini 发起连接时继续。</p>" +
+        '<form action="/approve" method="post"><input type="hidden" name="ticket" value="' +
+        ticket +
+        '"><label>Paseo 一次性配对码<input type="password" name="code" required autocomplete="off" maxlength="43"></label><button>同意并连接</button></form></main>' +
+        `<script nonce="${nonce}">
+            const button = document.querySelector("button");
+            button.form.addEventListener("submit", (event) => {
+              if (button.disabled) return event.preventDefault();
+              button.disabled = true;
+              button.textContent = "正在验证配对码...";
+            });
+          </script></html>`,
+    );
   }
   private approve: RequestHandler = (req, res) => {
     const { ticket, code } = req.body ?? {};
@@ -164,7 +175,22 @@ export class GeminiOAuth implements OAuthServerProvider {
     );
     if (grant.params.state)
       callback.searchParams.set("state", grant.params.state);
-    res.redirect(303, callback.href);
+    // 结束同源表单提交再导航，避免 Chromium 对 Google 后续跳转继续应用 form-action。
+    const href = callback.href
+      .replaceAll("&", "&amp;")
+      .replaceAll('"', "&quot;");
+    res.set(
+      "Content-Security-Policy",
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    );
+    res.type("html").send(
+      `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta http-equiv="refresh" content="0;url=${href}">
+      <title>返回 Gemini</title>
+      <main><p>配对成功，正在返回 Gemini...</p>
+      <a href="${href}" rel="noreferrer">继续前往 Gemini</a></main></html>`,
+    );
   };
   private grant(client: Client, code: string) {
     const grant = this.codes.get(code);
@@ -191,23 +217,31 @@ export class GeminiOAuth implements OAuthServerProvider {
     if (grant.params.redirectUri !== redirectUri)
       throw new InvalidGrantError("Invalid redirect URI");
     this.codes.delete(code);
-    return this.issue(client.client_id, now() + 30 * 86400);
+    return this.issue(client, now() + 30 * 86400);
   }
-  private issue(clientId: string, refreshUntil: number) {
+  private issue(client: Client, refreshUntil: number) {
     const access = token(),
       refresh = token();
-    this.session = {
-      access,
-      refresh,
-      clientId,
-      expiresAt: now() + 3600,
+    const expiresAt = Math.min(now() + 3600, refreshUntil);
+    this.store.saveSession({
+      origin: this.origin,
+      port: this.store.config.server.proxyPort,
+      client: {
+        client_id: client.client_id,
+        client_secret: client.client_secret,
+        client_secret_expires_at: client.client_secret_expires_at,
+        redirect_uris: client.redirect_uris,
+      },
+      accessHash: digest(access),
+      refreshHash: digest(refresh),
+      expiresAt,
       refreshUntil,
-    };
+    });
     return {
       access_token: access,
       refresh_token: refresh,
       token_type: "Bearer",
-      expires_in: 3600,
+      expires_in: expiresAt - now(),
       scope: "mcp",
     };
   }
@@ -218,34 +252,33 @@ export class GeminiOAuth implements OAuthServerProvider {
     resource?: URL,
   ) {
     this.check(resource, scopes);
-    const s = this.session;
+    const s = this.store.getSession();
     if (
       !s ||
-      s.clientId !== client.client_id ||
-      s.refresh !== refresh ||
-      s.refreshUntil <= now()
+      s.client.client_id !== client.client_id ||
+      s.refreshHash !== digest(refresh)
     )
       throw new InvalidGrantError("Invalid refresh token");
-    return this.issue(s.clientId, s.refreshUntil);
+    return this.issue(client, s.refreshUntil);
   }
   async verifyAccessToken(access: string) {
-    const s = this.session;
-    if (!s || s.access !== access || s.expiresAt <= now())
+    const s = this.store.getSession();
+    if (!s || s.accessHash !== digest(access) || s.expiresAt <= now())
       throw new InvalidTokenError("Invalid token");
     return {
       token: access,
-      clientId: s.clientId,
+      clientId: s.client.client_id,
       scopes: ["mcp"],
       resource: this.resource,
       expiresAt: s.expiresAt,
     };
   }
   async revokeToken(client: Client, request: OAuthTokenRevocationRequest) {
-    const s = this.session;
+    const s = this.store.getSession();
     if (
       s &&
-      client.client_id === s.clientId &&
-      [s.refresh, s.access].includes(request.token)
+      client.client_id === s.client.client_id &&
+      [s.refreshHash, s.accessHash].includes(digest(request.token))
     )
       this.revoke();
   }
@@ -302,7 +335,10 @@ export class GeminiOAuth implements OAuthServerProvider {
       }),
       express.json({ limit: "5mb", inflate: false }),
       async (req, res, next) => {
-        if (!req.auth || req.auth.token !== this.session?.access) {
+        if (
+          !req.auth ||
+          digest(req.auth.token) !== this.store.getSession()?.accessHash
+        ) {
           res.sendStatus(401);
           return;
         }

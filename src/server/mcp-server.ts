@@ -147,7 +147,8 @@ export class Gateway {
     return this.oauth.pair();
   }
   revoke() {
-    this.oauth?.revoke();
+    if (this.oauth) this.oauth.revoke();
+    else this.store.saveSession();
     this.proxy?.closeAllConnections();
     return this.state();
   }
@@ -169,7 +170,7 @@ export class Gateway {
   }
   private publicApp?: ReturnType<GeminiOAuth["app"]>;
   private prepare(origin: string) {
-    const oauth = origin ? new GeminiOAuth(origin) : undefined;
+    const oauth = origin ? new GeminiOAuth(origin, this.store) : undefined;
     const app = oauth?.app(async (req, res) => {
       if (this.oauth !== oauth) {
         res.sendStatus(401);
@@ -188,6 +189,7 @@ export class Gateway {
     try {
       const { oauth, app } = this.prepare(server.publicOrigin);
       this.proxy = await this.listen(server.proxyPort);
+      oauth?.restoreClient();
       this.oauth = oauth;
       this.publicApp = app;
       if (server.gostRelay) await this.syncRelay(this.store.config);
@@ -203,7 +205,7 @@ export class Gateway {
     await this.pending;
     await this.relay.stop();
     if (this.proxy) this.close(this.proxy);
-    this.oauth?.revoke();
+    this.oauth?.clearPending();
     this.proxy = undefined;
     this.oauth = undefined;
     this.publicApp = undefined;
@@ -232,7 +234,11 @@ export class Gateway {
         if (proxy && proxy !== prev) this.close(proxy);
         throw e;
       }
-      if (this.oauth !== prepared.oauth) this.revoke();
+      if (this.oauth !== prepared.oauth) {
+        this.oauth?.clearPending();
+        prev?.closeAllConnections();
+        prepared.oauth?.restoreClient();
+      }
       if (prev !== proxy || !next.server.gostRelay) await this.relay.stop();
       if (prev && prev !== proxy) this.close(prev);
       this.proxy = proxy;

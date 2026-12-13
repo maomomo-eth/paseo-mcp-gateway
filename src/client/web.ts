@@ -9,6 +9,7 @@ type CopyEvent = {
 // 插件同时在原生端运行，只声明本文件实际用到的浏览器接口。
 type Browser = {
   document?: {
+    createElement(tag: "a"): { download: string; href: string; click(): void };
     addEventListener(
       type: "copy",
       fn: (event: CopyEvent) => void,
@@ -29,7 +30,30 @@ type Browser = {
   };
   ClipboardItem?: new (data: { "text/plain": Promise<Blob> }) => unknown;
   Blob: new (text: string[], options: { type: string }) => Blob;
+  URL?: {
+    createObjectURL(blob: Blob): string;
+    revokeObjectURL(url: string): void;
+  };
 };
+
+export function downloadBackup(json: string) {
+  if (Platform.OS !== "web") return false;
+  const { document, URL, Blob } = globalThis as unknown as Browser;
+  if (!document?.createElement || !URL?.createObjectURL || !Blob) return false;
+  const link = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, "-");
+  link.download = `paseo-mcp-gateway-${stamp}.json`;
+  const url = URL.createObjectURL(
+    new Blob([json], { type: "application/json;charset=utf-8" }),
+  );
+  try {
+    link.href = url;
+    link.click();
+    return true;
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+}
 
 function copyViaEvent(text: string, doc: Browser["document"]) {
   if (!doc?.execCommand) return false;

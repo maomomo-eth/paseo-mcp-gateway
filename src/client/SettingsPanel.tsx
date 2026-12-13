@@ -1,5 +1,5 @@
-import { useMemo, useState, useRef } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useMemo, useState, useRef, type ReactNode } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   type PluginSurfaceProps,
   usePaseo,
@@ -13,7 +13,6 @@ import {
   SettingsAction,
   SettingsInput,
   SettingsSelect,
-  SettingsSection,
   SettingsSwitch,
   TextInput,
 } from "@getpaseo/plugin/client/ui";
@@ -35,6 +34,77 @@ import {
   type Project,
 } from "../shared/types";
 import { GeminiActions } from "./GeminiActions";
+import { serializeBackup } from "./backup";
+import { copyToClipboard, downloadBackup } from "./web";
+
+function Section({
+  theme,
+  title,
+  summary,
+  trailing,
+  expanded,
+  toggle,
+  children,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  title: string;
+  summary?: string;
+  trailing?: ReactNode;
+  expanded: boolean;
+  toggle: () => void;
+  children: ReactNode;
+}) {
+  const c = theme.colors;
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={title}
+          accessibilityState={{ expanded }}
+          onPress={toggle}
+          style={({ pressed }) => ({
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingVertical: 10,
+            backgroundColor: pressed ? c.surface2 : "transparent",
+          })}
+        >
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={c.foregroundMuted}
+          />
+          <Text
+            style={{
+              color: c.foreground,
+              fontSize: theme.fontSize?.base ?? 14,
+              fontWeight: "600",
+              flexShrink: 1,
+            }}
+          >
+            {title}
+          </Text>
+          {summary && (
+            <Text
+              style={{
+                color: c.foregroundMuted,
+                flexShrink: 1,
+                fontSize: theme.fontSize?.sm ?? 12,
+              }}
+            >
+              {summary}
+            </Text>
+          )}
+        </Pressable>
+        {trailing}
+      </View>
+      {expanded && children}
+    </View>
+  );
+}
 
 const names: Record<Permission, string> = {
   fsRead: "读取与搜索",
@@ -163,6 +233,18 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const [draft, setDraft] = useState<Config>();
   const passwords = useRef<RelayPasswords>({});
   const [open, setOpen] = useState("");
+  const [expanded, setExpanded] = useState({
+    projects: true,
+    gateway: false,
+    gost: false,
+    logs: false,
+    backup: false,
+  });
+  const section = (key: keyof typeof expanded) => ({
+    theme,
+    expanded: expanded[key],
+    toggle: () => setExpanded((prev) => ({ ...prev, [key]: !prev[key] })),
+  });
   const [picking, setPicking] = useState(false);
   const [notice, setNotice] = useState("");
   const [epoch, setEpoch] = useState(0);
@@ -176,6 +258,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const history = useQuery({
     queryKey: ["gateway", host.id, "recent"],
     queryFn: () => logs({}),
+    enabled: expanded.logs,
     refetchInterval: 3000,
   });
   const change = useMutation({
@@ -315,10 +398,44 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const add = (option?: ProjectOption) => {
     const project = projectDraft(cfg.projects, option);
     edit({ projects: [project, ...cfg.projects] });
+    setExpanded((prev) => ({ ...prev, projects: true }));
     setOpen(project.id);
     setPicking(false);
   };
   const running = current.data?.running;
+  const relaySummary = !cfg.server.gostRelay
+    ? "未启用"
+    : relay.data
+      ? {
+          off: "隧道已停止",
+          connecting: "正在连接",
+          connected: "远端映射已建立",
+          retrying: "连接中断，正在重试",
+          invalid: "连接参数无效，请检查主机和端口",
+          failed: "Relay 未启动，请检查程序与目录权限",
+        }[relay.data]
+      : relay.isError
+        ? "状态读取失败"
+        : "正在读取隧道状态";
+  const backup = async (download: boolean) => {
+    try {
+      const json = serializeBackup(saved);
+      if (download) {
+        setNotice(
+          downloadBackup(json)
+            ? "已请求下载配置备份"
+            : "当前环境不支持下载，请复制 JSON",
+        );
+      } else {
+        await copyToClipboard(json);
+        setNotice("已复制配置备份");
+      }
+    } catch {
+      setNotice(
+        download ? "导出失败，请尝试复制 JSON" : "复制失败，请检查剪贴板权限",
+      );
+    }
+  };
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
       <View
@@ -362,162 +479,8 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
         contentContainerStyle={{ padding: layout.compact ? 12 : 24, gap: 20 }}
         key={epoch}
       >
-        <SettingsSection title="Gemini 网页版">
-          <SettingsSwitch
-            label="启用 OAuth MCP 服务"
-            value={cfg.server.enabled}
-            onValueChange={(enabled) => server({ enabled })}
-          />
-          <SettingsInput
-            label="并发 Agent 上限"
-            initialValue={String(cfg.maxConcurrentAgents)}
-            onChangeText={(s) => edit({ maxConcurrentAgents: Number(s) })}
-          />
-
-          <SettingsInput
-            label="公网 HTTPS 域名"
-            placeholder="https://mcp.example.com"
-            initialValue={cfg.server.publicOrigin}
-            onChangeText={(s) =>
-              server({ publicOrigin: s.trim().replace(/\/$/, "") })
-            }
-          />
-          <SettingsInput
-            label="本机反向代理端口"
-            initialValue={String(cfg.server.proxyPort)}
-            onChangeText={(s) => server({ proxyPort: Number(s) })}
-          />
-          <Text style={muted}>
-            {running
-              ? "入口已监听 · 127.0.0.1:" + saved.server.proxyPort
-              : "公网入口未启用"}
-          </Text>
-          <SettingsSwitch
-            label="GOST Relay"
-            value={cfg.server.gostRelay}
-            onValueChange={(gostRelay) => {
-              passwords.current = {};
-              server({ gostRelay });
-            }}
-          />
-          {cfg.server.gostRelay && (
-            <>
-              <Text style={muted}>
-                {relay.data
-                  ? {
-                      off: "隧道已停止",
-                      connecting: "正在连接",
-                      connected: "远端映射已建立",
-                      retrying: "连接中断，正在重试",
-                      invalid: "连接参数无效，请检查主机和端口",
-                      failed: "Relay 未启动，请检查程序与目录权限",
-                    }[relay.data]
-                  : "正在读取隧道状态"}
-              </Text>
-              {!cfg.server.publicOrigin && (
-                <Text style={muted}>待配置 HTTPS 域名，外部访问已阻止</Text>
-              )}
-              <SettingsInput
-                label="远端回环端口"
-                initialValue={String(cfg.server.gostRemotePort)}
-                onChangeText={(s) => server({ gostRemotePort: Number(s) })}
-              />
-              <SettingsInput
-                label="Relay 主机"
-                placeholder="relay.example.com"
-                initialValue={r.host}
-                onChangeText={(host) => profile({ host })}
-              />
-              <SettingsInput
-                label="Relay 端口"
-                initialValue={String(r.port)}
-                onChangeText={(s) => profile({ port: Number(s) })}
-              />
-              <SettingsInput
-                label="Relay 用户名"
-                placeholder="匿名"
-                initialValue={r.username}
-                onChangeText={(username) => profile({ username })}
-              />
-              <SettingsInput
-                label="Relay 密码"
-                secureTextEntry
-                placeholder={r.hasPassword ? "已设置，留空不变" : "未设置"}
-                onChangeText={(s) => password("relay", s)}
-              />
-              <SettingsSelect
-                label="传输协议"
-                value={r.transport}
-                options={[
-                  { label: "TLS", value: "tls" },
-                  { label: "TCP", value: "tcp" },
-                ]}
-                onValueChange={(transport) => profile({ transport })}
-              />
-              {r.transport === "tls" && (
-                <SettingsInput
-                  label="TLS 证书域名"
-                  initialValue={r.serverName}
-                  placeholder="默认使用 Relay 主机"
-                  onChangeText={(serverName) => profile({ serverName })}
-                />
-              )}
-              <SettingsSelect
-                label="smux 版本"
-                value={String(r.mux)}
-                options={[
-                  { label: "v1", value: "1" },
-                  { label: "v2", value: "2" },
-                ]}
-                onValueChange={(v) => profile({ mux: v === "1" ? 1 : 2 })}
-              />
-              <SettingsSwitch
-                label="SOCKS5 前置代理"
-                value={r.socks.enabled}
-                onValueChange={(enabled) => {
-                  delete passwords.current.socks;
-                  socks({ enabled });
-                }}
-              />
-              {r.socks.enabled && (
-                <>
-                  <SettingsInput
-                    label="SOCKS5 主机"
-                    initialValue={r.socks.host}
-                    onChangeText={(host) => socks({ host })}
-                  />
-                  <SettingsInput
-                    label="SOCKS5 端口"
-                    initialValue={String(r.socks.port)}
-                    onChangeText={(s) => socks({ port: Number(s) })}
-                  />
-                  <SettingsInput
-                    label="SOCKS5 用户名"
-                    initialValue={r.socks.username}
-                    placeholder="匿名"
-                    onChangeText={(username) => socks({ username })}
-                  />
-                  <SettingsInput
-                    label="SOCKS5 密码"
-                    secureTextEntry
-                    placeholder={
-                      r.socks.hasPassword ? "已设置，留空不变" : "未设置"
-                    }
-                    onChangeText={(s) => password("socks", s)}
-                  />
-                </>
-              )}
-            </>
-          )}
-        </SettingsSection>
-        {running && !draft && (
-          <GeminiActions
-            key={saved.server.publicOrigin}
-            theme={theme}
-            origin={saved.server.publicOrigin}
-          />
-        )}
-        <SettingsSection
+        <Section
+          {...section("projects")}
           title={"授权项目 · " + cfg.projects.length}
           trailing={action("Plus", "添加项目", () => setPicking(true), true)}
         >
@@ -610,14 +573,171 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
               </View>
             );
           })}
-        </SettingsSection>
-        <SettingsSection
-          title="最近调用"
-          trailing={action(
-            "RefreshCw",
-            "刷新日志",
-            () => void history.refetch(),
+        </Section>
+        <Section {...section("gateway")} title="Gemini 与网关">
+          {running && !draft && (
+            <GeminiActions
+              key={saved.server.publicOrigin}
+              theme={theme}
+              origin={saved.server.publicOrigin}
+            />
           )}
+          <SettingsSwitch
+            label="启用 OAuth MCP 服务"
+            value={cfg.server.enabled}
+            onValueChange={(enabled) => server({ enabled })}
+          />
+          <SettingsInput
+            label="并发 Agent 上限"
+            initialValue={String(cfg.maxConcurrentAgents)}
+            onChangeText={(s) => edit({ maxConcurrentAgents: Number(s) })}
+          />
+
+          <SettingsInput
+            label="公网 HTTPS 域名"
+            placeholder="https://mcp.example.com"
+            initialValue={cfg.server.publicOrigin}
+            onChangeText={(s) =>
+              server({ publicOrigin: s.trim().replace(/\/$/, "") })
+            }
+          />
+          <SettingsInput
+            label="本机反向代理端口"
+            initialValue={String(cfg.server.proxyPort)}
+            onChangeText={(s) => server({ proxyPort: Number(s) })}
+          />
+          <Text style={muted}>
+            {running
+              ? "入口已监听 · 127.0.0.1:" + saved.server.proxyPort
+              : "公网入口未启用"}
+          </Text>
+        </Section>
+        <Section {...section("gost")} title="GOST Relay" summary={relaySummary}>
+          <SettingsSwitch
+            label="启用 GOST Relay"
+            value={cfg.server.gostRelay}
+            onValueChange={(gostRelay) => {
+              passwords.current = {};
+              server({ gostRelay });
+            }}
+          />
+          {cfg.server.gostRelay && (
+            <>
+              {!cfg.server.publicOrigin && (
+                <Text style={muted}>待配置 HTTPS 域名，外部访问已阻止</Text>
+              )}
+              <SettingsInput
+                label="远端回环端口"
+                initialValue={String(cfg.server.gostRemotePort)}
+                onChangeText={(s) => server({ gostRemotePort: Number(s) })}
+              />
+              <SettingsInput
+                label="Relay 主机"
+                placeholder="relay.example.com"
+                initialValue={r.host}
+                onChangeText={(host) => profile({ host })}
+              />
+              <SettingsInput
+                label="Relay 端口"
+                initialValue={String(r.port)}
+                onChangeText={(s) => profile({ port: Number(s) })}
+              />
+              <SettingsInput
+                label="Relay 用户名"
+                placeholder="匿名"
+                initialValue={r.username}
+                onChangeText={(username) => profile({ username })}
+              />
+              <SettingsInput
+                label="Relay 密码"
+                initialValue={passwords.current.relay}
+                secureTextEntry
+                placeholder={r.hasPassword ? "已设置，留空不变" : "未设置"}
+                onChangeText={(s) => password("relay", s)}
+              />
+              <SettingsSelect
+                label="传输协议"
+                value={r.transport}
+                options={[
+                  { label: "TLS", value: "tls" },
+                  { label: "TCP", value: "tcp" },
+                ]}
+                onValueChange={(transport) => profile({ transport })}
+              />
+              {r.transport === "tls" && (
+                <SettingsInput
+                  label="TLS 证书域名"
+                  initialValue={r.serverName}
+                  placeholder="默认使用 Relay 主机"
+                  onChangeText={(serverName) => profile({ serverName })}
+                />
+              )}
+              <SettingsSelect
+                label="smux 版本"
+                value={String(r.mux)}
+                options={[
+                  { label: "v1", value: "1" },
+                  { label: "v2", value: "2" },
+                ]}
+                onValueChange={(v) => profile({ mux: v === "1" ? 1 : 2 })}
+              />
+              <SettingsSwitch
+                label="SOCKS5 前置代理"
+                value={r.socks.enabled}
+                onValueChange={(enabled) => {
+                  delete passwords.current.socks;
+                  socks({ enabled });
+                }}
+              />
+              {r.socks.enabled && (
+                <>
+                  <SettingsInput
+                    label="SOCKS5 主机"
+                    initialValue={r.socks.host}
+                    onChangeText={(host) => socks({ host })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 端口"
+                    initialValue={String(r.socks.port)}
+                    onChangeText={(s) => socks({ port: Number(s) })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 用户名"
+                    initialValue={r.socks.username}
+                    placeholder="匿名"
+                    onChangeText={(username) => socks({ username })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 密码"
+                    initialValue={passwords.current.socks}
+                    secureTextEntry
+                    placeholder={
+                      r.socks.hasPassword ? "已设置，留空不变" : "未设置"
+                    }
+                    onChangeText={(s) => password("socks", s)}
+                  />
+                </>
+              )}
+            </>
+          )}
+        </Section>
+        <Section {...section("backup")} title="配置备份">
+          <Text style={muted}>
+            仅导出已保存的配置，包含项目路径与权限，不含密码和 OAuth 凭据。
+          </Text>
+          <View style={row}>
+            {Platform.OS === "web" &&
+              action("Download", "导出 JSON", () => void backup(true), true)}
+            {action("Copy", "复制 JSON", () => void backup(false), true)}
+          </View>
+        </Section>
+        <Section
+          {...section("logs")}
+          title="最近调用"
+          trailing={
+            expanded.logs &&
+            action("RefreshCw", "刷新日志", () => void history.refetch())
+          }
         >
           {history.isError ? (
             <Text style={{ color: c.statusDanger }}>日志读取失败</Text>
@@ -652,7 +772,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
               </Text>
             </View>
           ))}
-        </SettingsSection>
+        </Section>
       </ScrollView>
       <Modal title="选择 Paseo 项目" open={picking} onOpenChange={setPicking}>
         <Modal.Content scrollable={false}>
