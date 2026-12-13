@@ -3,7 +3,6 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { timingSafeEqual } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -12,12 +11,14 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { endpoint, idSchema, type Config } from "../shared/types";
+import { idSchema, type Config, type RelayPasswords } from "../shared/types";
 import { Sandbox, Denied } from "./sandbox";
 import { Audit } from "./audit-log";
-import { Store, token } from "./config-store";
+import { Store } from "./config-store";
 import { Bridge, type PaseoHostAdapter } from "./paseo-bridge";
 import { agentTools } from "./tools/agent-tools";
+import { GeminiOAuth } from "./gemini-oauth";
+import { GostRelay } from "./gost-relay";
 import { fsTools } from "./tools/fs-tools";
 import { gitTools } from "./tools/git-tools";
 
@@ -40,7 +41,24 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
       io: "input",
       target: "draft-7",
     }) as Tool["inputSchema"];
-    tools.push({ name, description, inputSchema });
+    const readOnlyHint = [
+      "list_allowed_projects",
+      "fs_read_file",
+      "fs_list_dir",
+      "fs_search",
+      "git_diff",
+      "git_log",
+      "git_status",
+      "paseo_list_providers",
+      "paseo_get_agent_status",
+      "paseo_wait_agent",
+    ].includes(name);
+    tools.push({
+      name,
+      description,
+      inputSchema,
+      annotations: { readOnlyHint, destructiveHint: !readOnlyHint },
+    });
     actions.set(name, (input, signal) => fn(schema.parse(input), signal));
   };
   fsTools(add, box);
@@ -99,20 +117,11 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
   };
 }
 
-async function body(req: IncomingMessage) {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > 5 * 1024 * 1024) throw new Denied("请求过大");
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-}
-
 export class Gateway {
   readonly audit: Audit;
-  private server?: ReturnType<typeof createServer>;
+  readonly relay: GostRelay;
+  private proxy?: ReturnType<typeof createServer>;
+  private oauth?: GeminiOAuth;
   private makeServer: ReturnType<typeof catalog>;
   private pending = Promise.resolve();
   private error?: string;
@@ -122,77 +131,115 @@ export class Gateway {
   ) {
     const box = new Sandbox(() => store.config, store.dir);
     this.audit = new Audit(store.dir);
+    this.relay = new GostRelay(store.dir);
     this.makeServer = catalog(box, new Bridge(box, adapter), this.audit);
   }
   state() {
     return {
       config: this.store.config,
-      running: !!this.server?.listening,
+      running: !!this.proxy?.listening && !!this.oauth,
       error: this.error,
     };
   }
-  private async listen(cfg: Config) {
+  pair() {
+    if (!this.oauth || !this.proxy?.listening)
+      throw new Denied("请先启用公网入口");
+    return this.oauth.pair();
+  }
+  revoke() {
+    this.oauth?.revoke();
+    this.proxy?.closeAllConnections();
+    return this.state();
+  }
+  private async listen(port: number) {
     const http = createServer((req, res) => {
-      this.handle(req, res).catch(() => {
-        if (!res.headersSent) res.writeHead(400);
-        res.end();
-      });
+      if (http !== this.proxy || !this.publicApp) {
+        res.writeHead(503).end();
+        return;
+      }
+      this.publicApp(req, res);
     });
     http.maxConnections = 64;
     http.requestTimeout = 15000;
     await new Promise<void>((resolve, reject) => {
       http.once("error", reject);
-      http.listen(cfg.server.port, cfg.server.host, () => resolve());
+      http.listen(port, "127.0.0.1", resolve);
     });
     return http;
   }
-  async start() {
-    if (this.store.config.server.enabled) {
-      try {
-        this.server = await this.listen(this.store.config);
-      } catch {
-        this.error = "监听失败，请检查端口是否被占用";
+  private publicApp?: ReturnType<GeminiOAuth["app"]>;
+  private prepare(origin: string) {
+    const oauth = origin ? new GeminiOAuth(origin) : undefined;
+    const app = oauth?.app(async (req, res) => {
+      if (this.oauth !== oauth) {
+        res.sendStatus(401);
+        return;
       }
+      await this.serve(req, res, req.body);
+    });
+    return { oauth, app };
+  }
+  private syncRelay({ server }: Config) {
+    return this.relay.sync(server.proxyPort, this.store.relayPayload());
+  }
+  async start() {
+    const { server } = this.store.config;
+    if (!server.enabled || (!server.publicOrigin && !server.gostRelay)) return;
+    try {
+      const { oauth, app } = this.prepare(server.publicOrigin);
+      this.proxy = await this.listen(server.proxyPort);
+      this.oauth = oauth;
+      this.publicApp = app;
+      if (server.gostRelay) await this.syncRelay(this.store.config);
+    } catch {
+      this.error = "监听失败，请检查端口是否被占用";
     }
   }
-  private close(http = this.server) {
-    if (http) {
-      http.close();
-      http.closeAllConnections();
-    }
+  private close(http: ReturnType<typeof createServer>) {
+    http.close();
+    http.closeAllConnections();
   }
   async stop() {
     await this.pending;
-    this.close();
-    this.server = undefined;
+    await this.relay.stop();
+    if (this.proxy) this.close(this.proxy);
+    this.oauth?.revoke();
+    this.proxy = undefined;
+    this.oauth = undefined;
+    this.publicApp = undefined;
   }
-  update(input?: unknown) {
+  update(input: unknown, passwords?: RelayPasswords) {
     const job = this.pending.then(async () => {
       const old = this.store.config;
-      const next =
-        input === undefined ? structuredClone(old) : this.store.validate(input);
-      if (input === undefined) next.server.authToken = token();
-      else if (next.server.authToken !== old.server.authToken)
-        throw new Denied("凭证已变更，请刷新");
-      const before = this.server;
-      const after = !next.server.enabled
-        ? undefined
-        : before?.listening && endpoint(next.server) === endpoint(old.server)
-          ? before
-          : await this.listen(next);
+      const next = this.store.validate(input);
+      const prev = this.proxy;
+      const origin = next.server.enabled ? next.server.publicOrigin : "";
+      const prepared =
+        origin &&
+        origin === this.oauth?.origin &&
+        old.server.proxyPort === next.server.proxyPort
+          ? { oauth: this.oauth, app: this.publicApp }
+          : this.prepare(origin);
+      let proxy: typeof this.proxy;
       try {
-        this.store.save(next);
+        if (origin || (next.server.enabled && next.server.gostRelay))
+          proxy =
+            prev?.listening && old.server.proxyPort === next.server.proxyPort
+              ? prev
+              : await this.listen(next.server.proxyPort);
+        this.store.save(next, passwords);
       } catch (e) {
-        if (after && after !== before) this.close(after);
+        if (proxy && proxy !== prev) this.close(proxy);
         throw e;
       }
-      this.server = after;
+      if (this.oauth !== prepared.oauth) this.revoke();
+      if (prev !== proxy || !next.server.gostRelay) await this.relay.stop();
+      if (prev && prev !== proxy) this.close(prev);
+      this.proxy = proxy;
+      this.oauth = prepared.oauth;
+      this.publicApp = prepared.app;
+      if (proxy && next.server.gostRelay) await this.syncRelay(next);
       this.error = undefined;
-      if (before && before !== after) {
-        // 管理请求可能来自旧端口，先允许响应写完。
-        before.close();
-        setTimeout(() => before.closeAllConnections(), 500).unref();
-      }
       return this.state();
     });
     this.pending = job.then(
@@ -201,64 +248,11 @@ export class Gateway {
     );
     return job;
   }
-  private async handle(req: IncomingMessage, res: ServerResponse) {
-    const mcp = req.url === "/mcp";
-    const auth = Buffer.from(req.headers.authorization ?? "");
-    const valid = () => {
-      const expected = Buffer.from(
-        "Bearer " +
-          (mcp ? this.store.config.server.authToken : this.store.admin),
-      );
-      return auth.length === expected.length && timingSafeEqual(auth, expected);
-    };
-    res.setHeader("Cache-Control", "no-store");
-    if (!valid()) {
-      res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end("Unauthorized");
-      return;
-    }
-    const url = new URL(endpoint(this.store.config.server));
-    if (
-      (req.headers.host !== url.host &&
-        req.headers.host !==
-          url.hostname + ":" + this.store.config.server.port) ||
-      (req.headers.origin !== undefined && req.headers.origin !== url.origin)
-    ) {
-      res.writeHead(403).end();
-      return;
-    }
-    const data =
-      (req.method === "POST" || req.method === "PUT") &&
-      req.url !== "/admin/reset-token"
-        ? await body(req)
-        : undefined;
-    if (!valid() || !this.store.config.server.enabled) {
-      res.writeHead(401).end();
-      return;
-    }
-    if (!mcp) {
-      let result: unknown;
-      switch (req.method + " " + req.url) {
-        case "GET /admin/config":
-          result = this.state();
-          break;
-        case "PUT /admin/config":
-          result = await this.update(data);
-          break;
-        case "POST /admin/reset-token":
-          result = await this.update();
-          break;
-        case "GET /admin/logs":
-          result = this.audit.recent();
-          break;
-        default:
-          res.writeHead(404).end();
-          return;
-      }
-      res
-        .writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
-        .end(JSON.stringify(result));
-      return;
-    }
+  private async serve(
+    req: IncomingMessage,
+    res: ServerResponse,
+    data: unknown,
+  ) {
     const server = this.makeServer();
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

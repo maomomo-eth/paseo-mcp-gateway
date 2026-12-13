@@ -13,7 +13,7 @@ test("沙箱边界", async (t) => {
   const outside = path.join(base, "repo-other");
   fs.mkdirSync(outside);
   const config = configSchema.parse({
-    server: { authToken: "a".repeat(40) },
+    server: {},
     projects: [
       {
         id: "p",

@@ -4,7 +4,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import path from "node:path";
 import os from "node:os";
-import { management, recent } from "../shared/types";
+import { management, recent, pairing, relayStatus } from "../shared/types";
 import { Store } from "./config-store";
 import { Gateway } from "./mcp-server";
 import { PaseoAdapter, MockAdapter } from "./paseo-bridge";
@@ -23,11 +23,18 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
   const ready = gateway.start();
+  server.handle(relayStatus, () => gateway.relay.status);
   server.handle(management, async (input, context) => {
     api = context.paseo;
     await ready;
     if (input.action === "get") return gateway.state();
-    return gateway.update(input.action === "save" ? input.config : undefined);
+    if (input.action === "revoke") return gateway.revoke();
+    return gateway.update(input.config, input.passwords);
+  });
+  server.handle(pairing, async (_, context) => {
+    api = context.paseo;
+    await ready;
+    return gateway.pair();
   });
   server.handle(recent, (_, context) => {
     api = context.paseo;
@@ -46,10 +53,11 @@ export async function standalone() {
   );
   await gateway.start();
   const { error, running, config } = gateway.state();
-  if (!running) throw new Error(error ?? "服务未开启");
+  if (!running)
+    throw new Error(error ?? "请先配置 server.publicOrigin 并启用 OAuth 服务");
   console.log(
     "Mock 网关监听端口",
-    config.server.port,
+    config.server.proxyPort,
     "数据目录",
     gateway.store.dir,
   );

@@ -10,7 +10,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { Gateway } from "../src/server/mcp-server";
 import { Store } from "../src/server/config-store";
 import { MockAdapter } from "../src/server/paseo-bridge";
-import { endpoint } from "../src/shared/types";
+import { createServer, request } from "node:http";
+import { oauthClient, host, origin } from "./oauth";
 
 test("真实 HTTP、MCP 和 Git 集成", async (t) => {
   const dir = fs.mkdtempSync(path.resolve(".integration-"));
@@ -31,7 +32,11 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
   await once(portProbe, "close");
   store.save(
     store.validate({
-      server: { ...store.config.server, port: address.port },
+      server: {
+        ...store.config.server,
+        proxyPort: address.port,
+        publicOrigin: origin,
+      },
       maxConcurrentAgents: 1,
       projects: [
         {
@@ -59,9 +64,36 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await gateway.start();
-  const url = new URL(endpoint(store.config.server));
-  const headers = { Authorization: "Bearer " + store.config.server.authToken };
-  const admin = { Authorization: "Bearer " + store.admin };
+  const { authorize } = oauthClient(address.port, gateway);
+  const { access_token } = await authorize();
+  const headers = { Authorization: "Bearer " + access_token };
+  // 模拟 HTTPS 反代，让官方客户端走实际 OAuth 入口。
+  const proxy = createServer((req, res) => {
+    const upstream = request(
+      {
+        host: "127.0.0.1",
+        port: address.port,
+        path: req.url,
+        method: req.method,
+        headers: { ...req.headers, host, "x-forwarded-proto": "https" },
+      },
+      (response) => {
+        res.writeHead(response.statusCode!, response.headers);
+        response.pipe(res);
+      },
+    );
+    upstream.on("error", () => res.destroy());
+    res.on("close", () => upstream.destroy());
+    req.pipe(upstream);
+  }).listen(0, "127.0.0.1");
+  t.after(() => {
+    proxy.close();
+    proxy.closeAllConnections();
+  });
+  await once(proxy, "listening");
+  const addr = proxy.address();
+  assert.ok(addr && typeof addr !== "string");
+  const url = new URL("http://127.0.0.1:" + addr.port + "/mcp");
   assert.equal((await fetch(url)).status, 401);
   assert.equal(
     (
@@ -70,10 +102,6 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       })
     ).status,
     403,
-  );
-  assert.equal(
-    (await fetch(new URL("/admin/config", url), { headers })).status,
-    401,
   );
   await client.connect(
     new StreamableHTTPClientTransport(url, { requestInit: { headers } }),
@@ -161,25 +189,37 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
       "Mock: next",
     );
   });
-  await t.test("审计与凭证轮换", async () => {
-    const response = await fetch(new URL("/admin/logs", url), {
-      headers: admin,
-    });
-    const text = await response.text();
-    assert.ok(!text.includes("private prompt") && text.includes("git_push"));
-    assert.equal(
-      (
-        await fetch(new URL("/admin/reset-token", url), {
-          method: "POST",
-          headers: admin,
-        })
-      ).status,
-      200,
-    );
-    assert.equal((await fetch(url, { headers })).status, 401);
-    assert.equal(
-      new Store(store.dir).config.server.authToken,
-      store.config.server.authToken,
+  await t.test("审计日志不记录提示词及授权信息", () => {
+    const text = JSON.stringify(gateway.audit.recent());
+    assert.ok(
+      !text.includes("private prompt") &&
+        !text.includes(access_token) &&
+        text.includes("git_push"),
     );
   });
+});
+
+test("迁移旧配置，不再生成本地认证信息", (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      server: {
+        host: "::1",
+        port: 6768,
+        authToken: "obsolete",
+        publicOrigin: origin,
+      },
+    }),
+    "utf8",
+  );
+  const store = new Store(dir);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(store.config.server.publicOrigin, origin);
+  assert.equal(saved.server.proxyPort, 6769);
+  for (const key of ["authToken", "port", "host"])
+    assert.ok(!(key in saved.server));
+  assert.equal(fs.existsSync(path.join(dir, "admin.token")), false);
 });

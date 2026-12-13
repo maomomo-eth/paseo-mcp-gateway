@@ -12,3 +12,5 @@ config.json
 audit.json
 .trash/
 .paseo-mcp-gateway/
+gost.json
+gateway-relay

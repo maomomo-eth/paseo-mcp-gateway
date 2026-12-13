@@ -7,6 +7,8 @@
     "node": ">=20"
   },
   "scripts": {
+    "build:relay": "go build -C relay -trimpath -buildvcs=false -o ../dist/gateway-relay .",
+    "test:relay": "go test -C relay -race ./...",
     "typecheck": "tsc --noEmit",
     "build": "tsc && node --input-type=module -e \"import {cpSync,copyFileSync,writeFileSync} from 'node:fs'; const d='dist/plugin/'; cpSync('src',d,{recursive:true}); copyFileSync('manifest.json',d+'paseo-plugin.json'); for(const [k,x] of [['server','ts'],['client','tsx']]) writeFileSync(d+'index.'+k+'.'+x,'export { default } from \\x22./'+k+'/index\\x22;\\n','utf8')\"",
     "start": "tsx -e \"import { standalone } from './src/server/index'; standalone()\"",
@@ -15,6 +17,7 @@
   "dependencies": {
     "@getpaseo/plugin": "0.21.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
     "picomatch": "^4.0.4",
     "react": "19.1.0",
     "react-native": "0.81.5",
@@ -23,6 +26,7 @@
     "zod": "4.4.3"
   },
   "devDependencies": {
+    "@types/express": "^5.0.0",
     "@types/node": "^20.19.0",
     "@types/picomatch": "^4.0.2",
     "@types/react": "^19.1.0",

@@ -29,13 +29,51 @@ export const projectSchema = z.strictObject({
   allowedProviders: list.default([]),
   denyGlobs: list.default(defaultDeny),
 });
+const relayHost = z
+  .string()
+  .trim()
+  .max(253)
+  .regex(/^[a-zA-Z0-9_.:-]*$/);
+const relayEndpoint = z.strictObject({
+  host: relayHost.default(""),
+  port: z.int().min(1).max(65535),
+  username: z.string().max(255).default(""),
+  hasPassword: z.boolean().default(false),
+});
+export const relaySchema = relayEndpoint.extend({
+  port: relayEndpoint.shape.port.default(8420),
+  transport: z.enum(["tcp", "tls"]).default("tls"),
+  serverName: relayHost.default(""),
+  mux: z.union([z.literal(1), z.literal(2)]).default(1),
+  socks: relayEndpoint
+    .extend({
+      enabled: z.boolean().default(false),
+      port: relayEndpoint.shape.port.default(1080),
+    })
+    .prefault({}),
+});
+export type RelaySettings = z.infer<typeof relaySchema>;
+export const relayPasswords = z.strictObject({
+  relay: z.string().max(255).optional(),
+  socks: z.string().max(255).optional(),
+});
+export type RelayPasswords = z.infer<typeof relayPasswords>;
 export const configSchema = z.strictObject({
   server: z.strictObject({
     enabled: z.boolean().default(true),
-    host: z.enum(["127.0.0.1", "::1"]).default("127.0.0.1"),
-    port: z.number().int().min(1).max(65535).default(6768),
-    authToken: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/),
+    publicOrigin: z
+      .string()
+      .trim()
+      .max(260)
+      .regex(
+        /^$|^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
+      )
+      .default(""),
+    proxyPort: z.int().min(1024).max(65535).default(6769),
+    gostRelay: z.boolean().default(false),
+    gostRemotePort: z.int().min(1024).max(65535).default(16769),
   }),
+  relay: relaySchema.prefault({}),
   projects: z.array(projectSchema).max(100).default([]),
   maxConcurrentAgents: z.number().int().min(1).max(20).default(3),
 });
@@ -55,8 +93,12 @@ export const management = defineRpc({
   name: "gateway.manage",
   input: z.discriminatedUnion("action", [
     z.object({ action: z.literal("get") }),
-    z.object({ action: z.literal("reset") }),
-    z.object({ action: z.literal("save"), config: configSchema }),
+    z.object({ action: z.literal("revoke") }),
+    z.object({
+      action: z.literal("save"),
+      config: configSchema,
+      passwords: relayPasswords.optional(),
+    }),
   ]),
   output: z.object({
     config: configSchema,
@@ -64,11 +106,27 @@ export const management = defineRpc({
     error: z.string().optional(),
   }),
 });
+const relayStatusSchema = z.enum([
+  "off",
+  "connecting",
+  "connected",
+  "retrying",
+  "invalid",
+  "failed",
+]);
+export type RelayStatus = z.infer<typeof relayStatusSchema>;
+export const relayStatus = defineRpc({
+  name: "gateway.relay",
+  input: z.object({}),
+  output: relayStatusSchema,
+});
+export const pairing = defineRpc({
+  name: "gateway.pair",
+  input: z.object({}),
+  output: z.object({ code: z.string(), expiresAt: z.number() }),
+});
 export const recent = defineRpc({
   name: "gateway.recent",
   input: z.object({}),
   output: z.array(auditSchema),
 });
-export function endpoint({ host, port }: Config["server"]) {
-  return "http://" + (host === "::1" ? "[::1]" : host) + ":" + port + "/mcp";
-}

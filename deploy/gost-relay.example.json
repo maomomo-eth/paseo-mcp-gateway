@@ -1,0 +1,49 @@
+{
+  "services": [
+    {
+      "name": "mcp-rtcp",
+      "addr": "127.0.0.1:16769",
+      "handler": {
+        "type": "rtcp"
+      },
+      "listener": {
+        "type": "rtcp",
+        "chain": "relay-chain"
+      },
+      "forwarder": {
+        "nodes": [
+          {
+            "name": "mcp",
+            "addr": "127.0.0.1:6769"
+          }
+        ]
+      }
+    }
+  ],
+  "chains": [
+    {
+      "name": "relay-chain",
+      "hops": [
+        {
+          "name": "relay",
+          "nodes": [
+            {
+              "name": "relay-server",
+              "addr": "mcp.example.com:8420",
+              "connector": {
+                "type": "relay",
+                "auth": {
+                  "username": "replace-with-username",
+                  "password": "replace-with-password"
+                }
+              },
+              "dialer": {
+                "type": "tls"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

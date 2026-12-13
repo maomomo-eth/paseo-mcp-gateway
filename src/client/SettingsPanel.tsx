@@ -1,27 +1,40 @@
-import { useState } from "react";
+import { useMemo, useState, useRef } from "react";
 import { Pressable, Text, View } from "react-native";
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
 import {
-  copyText,
+  type PluginSurfaceProps,
+  usePaseo,
+  useRpc,
+} from "@getpaseo/plugin/client";
+import {
+  FlatList,
   Icon,
+  Modal,
   ScrollView,
+  SettingsAction,
   SettingsInput,
   SettingsSelect,
   SettingsSection,
   SettingsSwitch,
+  TextInput,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import {
+  projectDraft,
+  projectOptions,
+  type ProjectOption,
+} from "./project-options";
+import {
   configSchema,
   management,
+  relayStatus,
   recent,
-  defaultDeny,
-  endpoint,
-  permissionsSchema,
   type Config,
+  type RelayPasswords,
+  type RelaySettings,
   type Permission,
   type Project,
 } from "../shared/types";
+import { GeminiActions } from "./GeminiActions";
 
 const names: Record<Permission, string> = {
   fsRead: "读取与搜索",
@@ -42,13 +55,115 @@ export function SettingsPanel(props: PluginSurfaceProps) {
   return <HostSettings key={props.host.id} {...props} />;
 }
 
+function ProjectChoices({
+  host,
+  theme,
+  configured,
+  onSelect,
+}: Pick<PluginSurfaceProps, "host" | "theme"> & {
+  configured: Project[];
+  onSelect: (option: ProjectOption) => void;
+}) {
+  const paseo = usePaseo();
+  const [search, setSearch] = useState("");
+  const list = useQuery({
+    queryKey: ["gateway", host.id, "project-options"],
+    queryFn: async () => (await paseo.projects.list()).projects,
+    retry: false,
+    refetchOnWindowFocus: false,
+    gcTime: 0,
+  });
+  const options = useMemo(
+    () => projectOptions(list.data ?? [], configured),
+    [list.data, configured],
+  );
+  const c = theme.colors;
+  const muted = {
+    color: c.foregroundMuted,
+    fontSize: theme.fontSize?.sm ?? 12,
+  };
+  if (list.isPending || list.isFetching)
+    return <Text style={muted}>正在读取 Paseo 项目...</Text>;
+  if (list.isError)
+    return (
+      <SettingsAction
+        label="无法读取当前主机的项目"
+        actionLabel="重试"
+        onPress={() => void list.refetch()}
+      />
+    );
+  if (!options.length)
+    return (
+      <Text style={muted}>
+        {list.data.length ? "没有可新增的项目" : "当前主机暂无 Paseo 项目"}
+      </Text>
+    );
+  const keyword = search.trim().toLowerCase();
+  const filtered = options.filter(
+    ({ name, rootPath }) =>
+      name.toLowerCase().includes(keyword) ||
+      rootPath.toLowerCase().includes(keyword),
+  );
+  return (
+    <>
+      <TextInput
+        accessibilityLabel="搜索项目名或路径"
+        placeholder="搜索项目名或路径"
+        placeholderTextColor={c.foregroundMuted}
+        autoCapitalize="none"
+        autoCorrect={false}
+        value={search}
+        onChangeText={setSearch}
+        style={{
+          color: c.foreground,
+          padding: 10,
+          borderWidth: 1,
+          borderColor: c.border,
+          borderRadius: 6,
+        }}
+      />
+      <FlatList
+        style={{ flex: 1, minHeight: 0 }}
+        data={filtered}
+        keyboardShouldPersistTaps="handled"
+        keyExtractor={(item) => item.rootPath}
+        ListEmptyComponent={<Text style={muted}>没有匹配的项目</Text>}
+        renderItem={({ item }) => (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => onSelect(item)}
+            style={({ pressed }) => ({
+              padding: 10,
+              gap: 4,
+              borderBottomWidth: 1,
+              borderColor: c.border,
+              backgroundColor: pressed ? c.surface2 : "transparent",
+            })}
+          >
+            <Text style={{ color: c.foreground, fontWeight: "600" }}>
+              {item.name}
+            </Text>
+            <Text style={muted}>{item.rootPath}</Text>
+          </Pressable>
+        )}
+      />
+    </>
+  );
+}
+
 function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const call = useRpc(management);
+  const status = useRpc(relayStatus);
+  const relay = useQuery({
+    queryKey: ["gateway", host.id, "relay"],
+    queryFn: () => status({}),
+    refetchInterval: 3000,
+  });
   const logs = useRpc(recent);
   const [draft, setDraft] = useState<Config>();
+  const passwords = useRef<RelayPasswords>({});
   const [open, setOpen] = useState("");
-  const [visible, reveal] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [notice, setNotice] = useState("");
   const [epoch, setEpoch] = useState(0);
   const [hover, setHover] = useState("");
@@ -64,16 +179,21 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     refetchInterval: 3000,
   });
   const change = useMutation({
-    mutationFn: call,
+    mutationFn: (input: Parameters<typeof call>[0]) =>
+      call(
+        input.action === "save"
+          ? { ...input, passwords: passwords.current }
+          : input,
+      ),
+    gcTime: 0,
     onSuccess: async (result) => {
       setDraft(undefined);
-      setConfirm(false);
-      reveal(false);
+      passwords.current = {};
       setEpoch((x) => x + 1);
       setNotice(result.error ?? "已更新");
       await current.refetch();
     },
-    onError: () => setNotice("更新失败，请检查绝对路径、端口及目录是否重叠"),
+    onError: () => setNotice("更新失败，请检查地址、端口、密码与目录权限"),
   });
   const c = theme.colors,
     small = theme.fontSize?.sm ?? 12,
@@ -136,11 +256,55 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const edit = (update: Partial<Config>) => {
     setDraft({ ...cfg, ...update });
     setNotice("");
-    setConfirm(false);
   };
   const server = (update: Partial<Config["server"]>) =>
     edit({ server: { ...cfg.server, ...update } });
+  const r = cfg.relay;
+  const profile = (update: Partial<RelaySettings>) =>
+    edit({ relay: { ...r, ...update } });
+  const socks = (update: Partial<RelaySettings["socks"]>) =>
+    profile({ socks: { ...r.socks, ...update } });
+  const password = (key: keyof RelayPasswords, value: string) => {
+    passwords.current[key] = value;
+    edit({});
+  };
   const save = () => {
+    if (
+      cfg.server.gostRelay &&
+      (!r.host || (r.socks.enabled && !r.socks.host))
+    ) {
+      setNotice("请填写 Relay 和已启用的 SOCKS5 主机");
+      return;
+    }
+    const prev = saved.relay;
+    const changed = (
+      a: RelaySettings | RelaySettings["socks"],
+      b: RelaySettings | RelaySettings["socks"],
+    ) => a.host !== b.host || a.port !== b.port || a.username !== b.username;
+    const proxyChanged = changed(r.socks, prev.socks);
+    if (
+      prev.socks.hasPassword &&
+      r.socks.username &&
+      proxyChanged &&
+      !passwords.current.socks
+    ) {
+      setNotice("SOCKS5 身份或地址已改变，请重新输入代理密码");
+      return;
+    }
+    if (
+      prev.hasPassword &&
+      r.username &&
+      !passwords.current.relay &&
+      (changed(r, prev) ||
+        r.transport !== prev.transport ||
+        r.serverName !== prev.serverName ||
+        (r.transport === "tcp" &&
+          r.socks.enabled &&
+          (proxyChanged || !prev.socks.enabled)))
+    ) {
+      setNotice("连接目标已改变，请重新输入 Relay 密码");
+      return;
+    }
     const result = configSchema.safeParse(cfg);
     if (!result.success) {
       setNotice("请检查：" + result.error.issues[0].path.join("."));
@@ -148,44 +312,11 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     }
     change.mutate({ action: "save", config: result.data });
   };
-  const copy = async (text: string) => {
-    try {
-      await copyText(text);
-      setNotice("已复制到剪贴板");
-    } catch {
-      setNotice("无法访问剪贴板");
-    }
-  };
-  const token = saved.server.authToken;
-  const gemini = JSON.stringify(
-    {
-      mcpServers: {
-        "paseo-gateway": {
-          httpUrl: endpoint(saved.server),
-          headers: { Authorization: "Bearer " + token },
-          timeout: 130000,
-        },
-      },
-    },
-    null,
-    2,
-  );
-  const add = () => {
-    const id = "p-" + Date.now().toString(36);
-    edit({
-      projects: [
-        ...cfg.projects,
-        {
-          id,
-          name: "",
-          rootPath: "",
-          permissions: permissionsSchema.parse({}),
-          allowedProviders: [],
-          denyGlobs: defaultDeny,
-        },
-      ],
-    });
-    setOpen(id);
+  const add = (option?: ProjectOption) => {
+    const project = projectDraft(cfg.projects, option);
+    edit({ projects: [project, ...cfg.projects] });
+    setOpen(project.id);
+    setPicking(false);
   };
   const running = current.data?.running;
   return (
@@ -211,86 +342,184 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           {hover ||
             notice ||
             current.data?.error ||
-            (draft ? "未保存" : endpoint(saved.server))}
+            (draft
+              ? "未保存"
+              : saved.server.publicOrigin
+                ? saved.server.publicOrigin + "/mcp"
+                : "未配置 HTTPS 域名")}
         </Text>
         {draft &&
           action("Undo2", "放弃修改", () => {
             setDraft(undefined);
+            passwords.current = {};
             setEpoch((x) => x + 1);
             setNotice("");
           })}
         {(draft || current.data?.error) && action("Save", "保存", save, true)}
       </View>
       <ScrollView
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ padding: layout.compact ? 12 : 24, gap: 20 }}
         key={epoch}
       >
-        <SettingsSection title="MCP 连接">
+        <SettingsSection title="Gemini 网页版">
           <SettingsSwitch
-            label="启用服务"
+            label="启用 OAuth MCP 服务"
             value={cfg.server.enabled}
             onValueChange={(enabled) => server({ enabled })}
-          />
-          <SettingsSelect
-            label="监听地址"
-            value={cfg.server.host}
-            options={[
-              { label: "127.0.0.1", value: "127.0.0.1" },
-              { label: "::1", value: "::1" },
-            ]}
-            onValueChange={(host) => server({ host })}
-          />
-          <SettingsInput
-            label="端口"
-            initialValue={String(cfg.server.port)}
-            onChangeText={(s) => server({ port: Number(s) })}
           />
           <SettingsInput
             label="并发 Agent 上限"
             initialValue={String(cfg.maxConcurrentAgents)}
             onChangeText={(s) => edit({ maxConcurrentAgents: Number(s) })}
           />
-          <View style={{ gap: 8, paddingVertical: 8 }}>
-            <View style={row}>
-              <Text style={{ ...normal, flexGrow: 1 }}>Bearer Token</Text>
-              {action(
-                visible ? "EyeOff" : "Eye",
-                visible ? "隐藏密钥" : "显示密钥",
-                () => reveal(!visible),
+
+          <SettingsInput
+            label="公网 HTTPS 域名"
+            placeholder="https://mcp.example.com"
+            initialValue={cfg.server.publicOrigin}
+            onChangeText={(s) =>
+              server({ publicOrigin: s.trim().replace(/\/$/, "") })
+            }
+          />
+          <SettingsInput
+            label="本机反向代理端口"
+            initialValue={String(cfg.server.proxyPort)}
+            onChangeText={(s) => server({ proxyPort: Number(s) })}
+          />
+          <Text style={muted}>
+            {running
+              ? "入口已监听 · 127.0.0.1:" + saved.server.proxyPort
+              : "公网入口未启用"}
+          </Text>
+          <SettingsSwitch
+            label="GOST Relay"
+            value={cfg.server.gostRelay}
+            onValueChange={(gostRelay) => {
+              passwords.current = {};
+              server({ gostRelay });
+            }}
+          />
+          {cfg.server.gostRelay && (
+            <>
+              <Text style={muted}>
+                {relay.data
+                  ? {
+                      off: "隧道已停止",
+                      connecting: "正在连接",
+                      connected: "远端映射已建立",
+                      retrying: "连接中断，正在重试",
+                      invalid: "连接参数无效，请检查主机和端口",
+                      failed: "Relay 未启动，请检查程序与目录权限",
+                    }[relay.data]
+                  : "正在读取隧道状态"}
+              </Text>
+              {!cfg.server.publicOrigin && (
+                <Text style={muted}>待配置 HTTPS 域名，外部访问已阻止</Text>
               )}
-              {action("Copy", "复制密钥", () => void copy(token))}
-              {!draft &&
-                action("RotateCcw", "重置密钥", () => setConfirm(!confirm))}
-            </View>
-            <Text selectable={visible} style={muted}>
-              {visible ? token : "••••••••••••  " + token.slice(-4)}
-            </Text>
-            {confirm && (
-              <View style={row}>
-                <Text style={normal}>旧密钥将立即失效</Text>
-                {action(
-                  "Check",
-                  "确认重置",
-                  () => change.mutate({ action: "reset" }),
-                  true,
-                  true,
-                )}
-                {action("X", "取消", () => setConfirm(false))}
-              </View>
-            )}
-            <View style={row}>
-              {action(
-                "ClipboardCopy",
-                "复制 Gemini 配置",
-                () => void copy(gemini),
-                true,
+              <SettingsInput
+                label="远端回环端口"
+                initialValue={String(cfg.server.gostRemotePort)}
+                onChangeText={(s) => server({ gostRemotePort: Number(s) })}
+              />
+              <SettingsInput
+                label="Relay 主机"
+                placeholder="relay.example.com"
+                initialValue={r.host}
+                onChangeText={(host) => profile({ host })}
+              />
+              <SettingsInput
+                label="Relay 端口"
+                initialValue={String(r.port)}
+                onChangeText={(s) => profile({ port: Number(s) })}
+              />
+              <SettingsInput
+                label="Relay 用户名"
+                placeholder="匿名"
+                initialValue={r.username}
+                onChangeText={(username) => profile({ username })}
+              />
+              <SettingsInput
+                label="Relay 密码"
+                secureTextEntry
+                placeholder={r.hasPassword ? "已设置，留空不变" : "未设置"}
+                onChangeText={(s) => password("relay", s)}
+              />
+              <SettingsSelect
+                label="传输协议"
+                value={r.transport}
+                options={[
+                  { label: "TLS", value: "tls" },
+                  { label: "TCP", value: "tcp" },
+                ]}
+                onValueChange={(transport) => profile({ transport })}
+              />
+              {r.transport === "tls" && (
+                <SettingsInput
+                  label="TLS 证书域名"
+                  initialValue={r.serverName}
+                  placeholder="默认使用 Relay 主机"
+                  onChangeText={(serverName) => profile({ serverName })}
+                />
               )}
-            </View>
-          </View>
+              <SettingsSelect
+                label="smux 版本"
+                value={String(r.mux)}
+                options={[
+                  { label: "v1", value: "1" },
+                  { label: "v2", value: "2" },
+                ]}
+                onValueChange={(v) => profile({ mux: v === "1" ? 1 : 2 })}
+              />
+              <SettingsSwitch
+                label="SOCKS5 前置代理"
+                value={r.socks.enabled}
+                onValueChange={(enabled) => {
+                  delete passwords.current.socks;
+                  socks({ enabled });
+                }}
+              />
+              {r.socks.enabled && (
+                <>
+                  <SettingsInput
+                    label="SOCKS5 主机"
+                    initialValue={r.socks.host}
+                    onChangeText={(host) => socks({ host })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 端口"
+                    initialValue={String(r.socks.port)}
+                    onChangeText={(s) => socks({ port: Number(s) })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 用户名"
+                    initialValue={r.socks.username}
+                    placeholder="匿名"
+                    onChangeText={(username) => socks({ username })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 密码"
+                    secureTextEntry
+                    placeholder={
+                      r.socks.hasPassword ? "已设置，留空不变" : "未设置"
+                    }
+                    onChangeText={(s) => password("socks", s)}
+                  />
+                </>
+              )}
+            </>
+          )}
         </SettingsSection>
+        {running && !draft && (
+          <GeminiActions
+            key={saved.server.publicOrigin}
+            theme={theme}
+            origin={saved.server.publicOrigin}
+          />
+        )}
         <SettingsSection
           title={"授权项目 · " + cfg.projects.length}
-          trailing={action("Plus", "添加项目", add, true)}
+          trailing={action("Plus", "添加项目", () => setPicking(true), true)}
         >
           {cfg.projects.length === 0 && <Text style={muted}>暂无授权目录</Text>}
           {cfg.projects.map((p) => {
@@ -425,6 +654,22 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           ))}
         </SettingsSection>
       </ScrollView>
+      <Modal title="选择 Paseo 项目" open={picking} onOpenChange={setPicking}>
+        <Modal.Content scrollable={false}>
+          {picking && (
+            <ProjectChoices
+              host={host}
+              theme={theme}
+              configured={cfg.projects}
+              onSelect={add}
+            />
+          )}
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            {action("Pencil", "手动填写", () => add(), true)}
+            {action("X", "取消", () => setPicking(false), true)}
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

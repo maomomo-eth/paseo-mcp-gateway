@@ -1,6 +1,6 @@
 # Paseo MCP Gateway
 
-把选定目录、Git 仓库和 Paseo 任务开放给本机 MCP 客户端。默认地址为 `http://127.0.0.1:6768/mcp`。初始项目列表为空，新项目的七项权限均关闭。
+通过 HTTPS 和 OAuth 将选定目录、Git 仓库和 Paseo 任务连接到 Gemini 网页版。仅提供 OAuth MCP 入口，默认由 HTTPS 反代转发至 `127.0.0.1:6769/mcp`。初始项目列表为空，新项目的七项权限均关闭。
 
 ## 本地构建与测试
 
@@ -13,33 +13,9 @@ npm run build
 npm test
 ```
 
-测试使用临时仓库和随机回环端口，不推送代码，也不调用付费模型。要单独启动 Mock 服务，执行：
+测试使用临时仓库、随机回环端口、模拟反向代理和 Mock 模型。官方 MCP 客户端通过 OAuth 完成授权后执行工具调用，不推送代码，也不调用付费模型。
 
-```bash
-npm start
-```
-
-首次启动生成 `.gateway/config.json` 和 `.gateway/admin.token`。用本机编辑器打开配置，保留自动生成的 `server.authToken`，把下列示例合并进 `projects` 数组。换成已存在的绝对路径，再重启 Mock。不要让项目目录包含网关数据目录。
-
-```json
-{
-  "id": "demo",
-  "name": "只读示例",
-  "rootPath": "/home/user/dev/js/demo",
-  "permissions": {
-    "fsRead": true,
-    "gitRead": true,
-    "allowAgentOrchestration": true
-  },
-  "allowedProviders": ["mock/echo"]
-}
-```
-
-先调用 `list_allowed_projects`，再用 `paseo_spawn_agent` 发送下列参数。用返回的 `agentId` 调用 `paseo_wait_agent`，应收到模拟回显。Mock 不创建工作树。按下 Ctrl+C 停止，避免与真实插件争用端口。
-
-```json
-{"projectId":"demo","provider":"mock","model":"echo","prompt":"测试连接"}
-```
+单独运行 `npm start` 可测试 OAuth 服务发现和未授权访问。首次启动生成 `.gateway/config.json`，若未设置 `server.publicOrigin` 则提示配置后退出。使用测试用 HTTPS 域名，确保 `server.proxyPort` 不与运行中的插件冲突。完整的配对、工具调用、刷新和撤销流程可用 `npm test` 验证。
 
 ## 接入 Paseo
 
@@ -50,7 +26,11 @@ paseo plugin install "$PWD/dist/plugin"
 paseo plugin ls
 ```
 
-状态应为 `running`。打开设置中的插件页面，进入 MCP Gateway。添加项目，填入真实绝对路径，选择权限，点击保存。监听失败时修改端口后保存。每次插件启动后，首次调度前需要打开一次面板，让服务端取得当前主机的 Paseo SDK 上下文。
+状态应为 `running`。打开设置中的插件页面，进入 MCP Gateway，在“授权项目”中点击“添加项目”。按名称或路径搜索当前主机已登记的 Paseo 项目，核对根目录后选中。名称和项目根目录会自动填入，不使用工作区或 worktree 路径。也可选择“手动填写”，输入名称和真实绝对路径。
+
+选中项目只会创建草稿，七项权限默认关闭。按需开启权限，点击“保存”后授权才生效。候选列表仅在管理面板中读取，不通过 MCP 对外提供。已添加的目录不会重复列出，保存时服务端仍会校验真实路径并拒绝重复或重叠的目录。
+
+监听失败时修改端口后保存。每次插件启动后，首次调度前需要打开一次面板，让服务端取得当前主机的 Paseo SDK 上下文。
 
 修改源码后执行：
 
@@ -62,25 +42,70 @@ paseo plugin logs paseo-mcp-gateway
 
 真实插件默认使用 `~/.paseo-mcp-gateway`。可通过 Daemon 环境变量 `PASEO_GATEWAY_DIR` 指定独立目录。不同实例不能共用数据目录或端口。
 
-## 连接 Gemini CLI
+## 连接 Gemini 网页版
 
-面板中的“复制 Gemini 配置”会复制包含真实密钥的配置。将其合并到用户级 `~/.gemini/settings.json`，保留其他服务和设置，不要提交到仓库。也可以手工使用以下模板：
+使用 [Gemini 自定义应用](https://support.google.com/gemini/answer/17209137?hl=en) 接入。先确认账号有 `Connected Apps → Custom apps` 入口。按 Google 当前说明，需年满 18 岁、位于美国、使用个人 Google 账号、启用历史记录，功能仅支持英语。
 
-```json
-{
-  "mcpServers": {
-    "paseo-gateway": {
-      "httpUrl": "http://127.0.0.1:6768/mcp",
-      "headers": {
-        "Authorization": "Bearer <替换为面板中的 Token>"
-      },
-      "timeout": 130000
+### 配置公网入口
+
+1. 准备一个专用域名，例如 `mcp.example.com`，以及可信的 HTTPS 反向代理或隧道。域名不要与其他应用共享。
+2. 在 Paseo 的 MCP Gateway 面板中填写公网域名 `https://mcp.example.com`，不附加路径，保存。默认域名为空，公网入口关闭。仅填写域名不会自动配置 DNS、证书或隧道。
+3. 让同机反向代理将该域名的所有路径转发到 `127.0.0.1:6769`，或使用下方的 GOST 方案。保留公网 Host，覆盖 `X-Forwarded-Proto` 为 `https`。OAuth 发现、注册、授权和令牌交换需要独立路径，不可只转发 `/mcp`。
+4. 在代理层限制请求频率和请求体大小，禁用缓存与响应缓冲，不记录授权头、请求体或查询字符串。不要在入口再套一层交互式登录页。
+
+同机 Caddy 配置示例，替换域名后使用：
+
+```caddyfile
+mcp.example.com {
+    reverse_proxy 127.0.0.1:6769 {
+        header_up Host {host}
+        header_up X-Forwarded-Proto https
+        flush_interval -1
     }
-  }
 }
 ```
 
-重启 Gemini CLI，运行 `/mcp` 检查连接，再请求列出授权项目。使用 Streamable HTTP 及其 SSE 响应，不使用旧式独立的 `/sse` 路由。密钥重置后需同步更新客户端。回环地址指向客户端所在机器，远程使用需要独立的受信任隧道，不要把端口直接暴露到公网。
+在外网验证以下三个请求，应分别返回 200、401 和 404。第二项的响应头应包含 `resource_metadata`。若管理接口返回其他状态，先检查反向代理目标。
+
+```bash
+curl -i https://mcp.example.com/.well-known/oauth-authorization-server
+curl -i https://mcp.example.com/mcp
+curl -i https://mcp.example.com/admin/config
+```
+
+### 使用 GOST Relay
+
+可选方案：远端 HTTPS 反代 → 远端回环端口 16769 → GOST v3 Relay → 本机 OAuth 入口 6769。示例中的 8420 是 GOST 服务端的连接端口，不是网站端口。远端需要已有允许 TCP BIND 的 GOST 服务及可用的 HTTPS 域名。请勿与其他实例共用同一远端映射端口。
+
+插件负责启动和停止 Go 辅助进程，不需要独立的 GOST 服务。以下命令在 Linux 和 Go 1.25 以上环境中执行，数据目录须与 Paseo 插件一致：
+
+```bash
+npm run build:relay
+data="${PASEO_GATEWAY_DIR:-$HOME/.paseo-mcp-gateway}"
+install -d -m 700 "$data"
+install -m 700 dist/gateway-relay "$data/gateway-relay"
+```
+
+在 Paseo 的 MCP Gateway 设置中打开 GOST Relay，所有参数直接在面板中维护，无需独立 GOST 服务或外部 JSON 文件。
+
+1. 填写 Relay 主机、端口、用户名和密码，以及远端回环端口。地址和端口分开填写。
+2. 传输协议选择 TLS 或 TCP。使用 TLS 时可指定证书域名，默认按 Relay 主机验证证书。跨公网应使用 TLS，明文 TCP 仅适用于已有加密保护的链路。smux 版本必须与服务端一致。
+3. 需要前置代理时打开 SOCKS5，填写主机、端口以及可选的用户名和密码。
+4. 保存后，连接参数有变化时插件自动重连。远端 HTTPS 代理的上游使用远端回环地址，例如 `127.0.0.1:16769`。未填写公网域名时隧道可建立，但入口只返回 503。
+
+升级首次启动时，插件从旧版选择的 GOST 配置导入连接参数，后续独立使用插件数据目录中的 `config.json`。密码在该文件中以明文保存，文件权限为 600，目录权限为 700。管理接口不返回 Relay 和 SOCKS5 密码。密码框留空保留已保存的密码，清除用户名并保存则移除该认证。变更认证目标时需重新输入对应密码。
+
+连接失败会自动退避重试，最长间隔为 30 秒。关闭 Relay、停用网关或停止插件时隧道同步退出。运行 `npm run test:relay` 检查协议和重连，构建辅助进程后执行 `npm test` 可额外验证跨进程启停。
+
+### 在网页中授权
+
+1. 在 Paseo 面板点击“复制 MCP 地址”。进入 [Gemini 网页版](https://gemini.google.com/)，选择 `Settings → Connected Apps → Custom apps`，添加 `https://mcp.example.com/mcp`。部分界面需先进入 `Personal Intelligence`。
+2. 点击 `Next`。网关使用 [Google 的 OAuth 接入流程](https://developers.google.com/connected-apps/mcp/oauth)，支持动态客户端注册和 PKCE，无需填写客户端密钥。
+3. 核对授权页域名，回 Paseo 点击“复制一次性配对码”，在授权页中粘贴并确认。配对码有效期为 5 分钟，不要发到聊天窗口。只对本人刚发起的连接授权。
+4. 返回 Gemini，输入 `@` 选中应用，先请求列出授权项目。建议初次只授予测试目录的读取权限。连接会继承网关当前和后续新增的项目授权。
+5. 在 Paseo 点击“撤销 Gemini 授权”可使现有令牌和配对码失效。关闭 OAuth MCP 服务并保存，将停止监听并断开插件管理的 GOST 隧道。
+
+目前仅支持一个活跃的 Gemini 连接，仅接受 Google 正式回调域名。访问令牌有效期为 1 小时，刷新令牌每次轮换，最长授权期为 30 天。授权状态仅保留在内存中，重启插件、变更公网入口或重新授权后需要重新连接。
 
 ## 工具与权限
 
@@ -99,14 +124,7 @@ paseo plugin logs paseo-mcp-gateway
 
 ## 管理与审计
 
-面板通过 Paseo RPC 调用管理逻辑，即使关闭监听也能重新打开。内部 REST 与 MCP 共用监听地址，但必须使用 `admin.token` 中的独立管理凭证作为 Bearer，禁止交给外部模型。
-
-| 请求 | 用途 |
-| --- | --- |
-| `GET /admin/config` | 获取配置和运行状态 |
-| `PUT /admin/config` | 提交完整配置对象，保留当前密钥 |
-| `POST /admin/reset-token` | 轮换 MCP 密钥 |
-| `GET /admin/logs` | 查询最近 100 条记录 |
+配置、配对、撤销和审计查询均通过 Paseo RPC 完成，无 HTTP 管理接口。关闭服务后仍可从面板重新开启。升级时自动移除旧配置中的静态密钥与本地监听字段。只接受 OAuth 颁发的访问令牌。
 
 内存和 `audit.json` 各保留最近 100 次调用。参数摘要只记录字段名，不记录正文、提示词或密钥。面板每 3 秒刷新。回收站不自动清理，恢复时先核对备份路径和当前内容。
 
@@ -116,4 +134,4 @@ paseo plugin logs paseo-mcp-gateway
 - 文件工具按 UTF-8 处理，读写上限为 2 MiB，读取最多返回 64000 个字符。搜索最多扫描 5000 个条目和 16 MiB 内容。路径检查不能消除其他本地进程并发替换目录带来的竞态，不要授权其他不可信用户可写的目录。
 - Git 权限独立于文件权限。仅支持根目录中有独立 `.git` 目录的仓库。分支切换会修改工作区，推送可能包含历史中的敏感数据。拒绝规则不能清洗提交历史，也不能隔离本地 Git 配置或过滤器。
 - Agent 调度是独立的高权限委托，不是受文件工具限制的进程沙箱。真实模型的读写、命令和联网权限取决于 Provider 与宿主策略。仅向可信客户端开放，优先使用隔离环境。撤销授权不会中止已经提交给宿主的工作。
-- 参考 [Paseo 插件接口](https://paseo.sh/docs/plugins/reference) 和 [Gemini CLI 的 MCP 配置](https://geminicli.com/docs/tools/mcp-server/)。
+- 参考 [Paseo 插件接口](https://paseo.sh/docs/plugins/reference) 和 [Gemini 网页版自定义应用说明](https://support.google.com/gemini/answer/17209137?hl=en)。
