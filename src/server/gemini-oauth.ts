@@ -26,6 +26,7 @@ import {
   token,
   type Store,
 } from "./config-store";
+import { favicon, iconPng } from "./gateway-icon";
 
 type Grant = {
   clientId: string;
@@ -39,6 +40,7 @@ const sameHash = (a: string | undefined, b: string) =>
 const googleRedirect =
   /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[a-zA-Z0-9._~-]+$/;
 const now = () => Math.floor(Date.now() / 1000);
+const geminiOrigin = "https://gemini.google.com";
 
 function put<T extends { expiresAt: number }>(map: Map<string, T>, value: T) {
   for (const [key, entry] of map) if (entry.expiresAt <= now()) map.delete(key);
@@ -328,29 +330,51 @@ export class GeminiOAuth implements OAuthServerProvider {
     app.set("trust proxy", 1);
     app.disable("x-powered-by");
     const issuerUrl = new URL(this.origin);
+    // 仅记录校验项，每类只提示一次，避免把外部输入或凭据写入插件日志。
+    const reported = new Set<string>();
     app.use((req, res, next) => {
       res.set({
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
       });
-      if (
-        req.headers.host !== issuerUrl.host ||
-        req.headers["x-forwarded-proto"] !== "https"
-      ) {
-        res.sendStatus(403);
-        return;
-      }
+      const invalid = [];
+      if (req.headers.host !== issuerUrl.host) invalid.push("Host");
+      if (req.headers["x-forwarded-proto"] !== "https")
+        invalid.push("X-Forwarded-Proto");
       if (
         req.headers.origin &&
         req.headers.origin !== this.origin &&
-        req.headers.origin !== "https://gemini.google.com"
-      ) {
+        req.headers.origin !== geminiOrigin
+      )
+        invalid.push("Origin");
+      if (invalid.length) {
+        const reason = invalid.join(", ");
+        if (req.path === "/register" && !reported.has(reason)) {
+          reported.add(reason);
+          console.warn("OAuth 注册请求被拒绝，检查反代请求头：" + reason);
+        }
         res.sendStatus(403);
         return;
       }
       next();
     });
+    // 仅允许 Gemini 网页跨域读取公开图标，不携带凭据。
+    for (const [path, type, data] of [
+      ["/icon.png", "image/png", iconPng],
+      ["/favicon.ico", "image/x-icon", favicon],
+    ] as const) {
+      app.options(path, (_req, res) => {
+        res.set({
+          "Access-Control-Allow-Origin": geminiOrigin,
+          "Access-Control-Allow-Methods": "GET, HEAD",
+          "Access-Control-Allow-Headers": "Content-Type",
+        }).sendStatus(204);
+      });
+      app.get(path, (_req, res) => {
+        res.set("Access-Control-Allow-Origin", geminiOrigin).type(type).send(data);
+      });
+    }
     app.post(
       "/approve",
       express.urlencoded({ extended: false, limit: "2kb" }),

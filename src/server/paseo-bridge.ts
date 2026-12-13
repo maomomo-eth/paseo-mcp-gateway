@@ -14,6 +14,7 @@ export interface Task {
   modeId?: string;
   prompt: string;
   worktree?: boolean;
+  workspaceId?: string;
 }
 type Status =
   | "running"
@@ -36,13 +37,14 @@ interface WorkspaceInfo {
   kind: string;
   status: string;
 }
+type BeforeCreate = (workspace?: WorkspaceInfo) => void;
 export interface PaseoHostAdapter {
   list(): Promise<{ provider: string; models: string[]; modes: string[] }[]>;
   listWorkspaces(): Promise<WorkspaceInfo[]>;
   listAgents(): Promise<AgentInfo[]>;
   describe(id: string): Promise<AgentInfo | null>;
   output(id: string): Promise<string>;
-  spawn(root: string, task: Task, beforeCreate?: () => void): Promise<string>;
+  spawn(root: string, task: Task, beforeCreate?: BeforeCreate): Promise<string>;
   send(id: string, prompt: string): Promise<void>;
 }
 
@@ -50,6 +52,20 @@ type Api = PluginHandlerContext["paseo"];
 type Snapshot = Awaited<
   ReturnType<Api["agents"]["list"]>
 >["entries"][number]["agent"];
+
+type WorkspaceSnapshot = Awaited<
+  ReturnType<Api["workspaces"]["list"]>
+>["entries"][number];
+
+function workspaceInfo(w: WorkspaceSnapshot): WorkspaceInfo {
+  return {
+    workspaceId: w.id,
+    projectRootPath: w.projectRootPath,
+    cwd: w.workspaceDirectory,
+    kind: w.workspaceKind,
+    status: w.status,
+  };
+}
 
 function agentInfo(a: Snapshot): AgentInfo {
   return {
@@ -98,13 +114,7 @@ export class PaseoAdapter implements PaseoHostAdapter {
     const { workspaces } = this.api();
     return pages(
       (page) => workspaces.list({ page }),
-      (w) => ({
-        workspaceId: w.id,
-        projectRootPath: w.projectRootPath,
-        cwd: w.workspaceDirectory,
-        kind: w.workspaceKind,
-        status: w.status,
-      }),
+      workspaceInfo,
     );
   }
   async listAgents() {
@@ -136,12 +146,23 @@ export class PaseoAdapter implements PaseoHostAdapter {
       }),
     );
   }
-  async spawn(cwd: string, t: Task, beforeCreate?: () => void) {
+  async spawn(root: string, t: Task, beforeCreate?: BeforeCreate) {
     const provider = t.provider;
     const info = (await this.list()).find((p) => p.provider === provider);
     if (!info) throw new Denied("Provider 不可用");
     const model = t.model ?? info.models[0];
     if (!model || !info.models.includes(model)) throw new Denied("模型不可用");
+    const workspace =
+      t.workspaceId !== undefined
+        ? this.api().workspaces.ref(t.workspaceId)
+        : undefined;
+    const checkWorkspace = (snapshot: WorkspaceSnapshot | null) => {
+      if (!snapshot || snapshot.id !== t.workspaceId)
+        throw new Denied("工作区不存在或未授权");
+      beforeCreate?.(workspaceInfo(snapshot));
+      return snapshot.workspaceDirectory;
+    };
+    const cwd = workspace ? checkWorkspace(await workspace.refresh()) : root;
     if (t.modeId) {
       const modesResult = await this.api()
         .providers.listModes(provider, { cwd })
@@ -153,15 +174,22 @@ export class PaseoAdapter implements PaseoHostAdapter {
       const availableModes = modesResult?.modes?.map((m) => m.id);
       if (hasError || !availableModes || !availableModes.includes(t.modeId))
         throw new Denied("模式不可用");
+      // 模式按目录查询，创建前重新确认工作区归属及目录没有变化。
+      if (workspace && checkWorkspace(await workspace.refresh()) !== cwd)
+        throw new Denied("工作区目录已变更，请重试");
     }
-    beforeCreate?.();
-    const handle = await this.api().agents.create({
-      cwd,
+    const options = {
       config: {
         provider: provider + "/" + model,
         ...(t.modeId ? { modeId: t.modeId } : {}),
       },
       prompt: t.prompt,
+    };
+    if (workspace) return (await workspace.agents.create(options)).id;
+    beforeCreate?.();
+    const handle = await this.api().agents.create({
+      ...options,
+      cwd,
       worktree: t.worktree
         ? { mode: "branch-off", newBranch: "gateway-" + randomUUID() }
         : undefined,
@@ -215,14 +243,27 @@ export class MockAdapter implements PaseoHostAdapter {
       },
     ];
   }
-  async spawn(cwd: string, t: Task, beforeCreate?: () => void) {
+  async spawn(cwd: string, t: Task, beforeCreate?: BeforeCreate) {
     if (t.provider !== "mock" || (t.model && t.model !== "echo") || t.worktree)
       throw new Denied("Mock 仅支持 mock/echo，不创建工作树");
     if (t.modeId && !["auto-review", "full-access"].includes(t.modeId))
       throw new Denied("模式不可用");
-    beforeCreate?.();
+    const workspace =
+      t.workspaceId === undefined
+        ? undefined
+        : (await this.listWorkspaces()).find(
+            (w) => w.workspaceId === t.workspaceId,
+          );
+    beforeCreate?.(workspace);
+    if (t.workspaceId !== undefined && !workspace)
+      throw new Denied("工作区不存在或未授权");
     const id = randomUUID();
-    this.tasks.set(id, { cwd, modeId: t.modeId ?? null, until: 0, text: "" });
+    this.tasks.set(id, {
+      cwd: workspace?.cwd ?? cwd,
+      modeId: t.modeId ?? null,
+      until: 0,
+      text: "",
+    });
     await this.send(id, t.prompt);
     return id;
   }
@@ -418,6 +459,8 @@ export class Bridge {
   }
   async spawn(projectId: string, task: Task, signal?: AbortSignal) {
     const expected = this.captureSession(signal);
+    if (task.workspaceId !== undefined && task.worktree)
+      throw new Denied("workspaceId 不能与 worktree: true 同用");
     return this.schedule(async () => {
       this.assertSession(expected, signal);
       const { rootPath: root, defaultModes } = this.box.project(
@@ -434,7 +477,7 @@ export class Bridge {
       };
       this.check(owner);
       await this.reserve();
-      const verifyBeforeCreate = () => {
+      const verify = () => {
         this.assertSession(expected, signal);
         const current = this.check(owner);
         if (
@@ -444,11 +487,22 @@ export class Bridge {
           throw new Denied("默认 Agent 模式已变更，请重试");
         if (task.worktree) this.box.project(projectId, "gitWrite");
       };
-      verifyBeforeCreate();
+      verify();
       const agentId = await this.adapter.spawn(
         root,
         { ...task, modeId },
-        verifyBeforeCreate,
+        (workspace) => {
+          verify();
+          if (task.workspaceId === undefined) return;
+          const resolve = this.box.agentScope(projectId);
+          if (
+            !workspace ||
+            workspace.workspaceId !== task.workspaceId ||
+            resolve(workspace.cwd) !== projectId ||
+            resolve(workspace.projectRootPath) !== projectId
+          )
+            throw new Denied("工作区不存在或未授权");
+        },
       );
       this.active.add(agentId);
       const next = new Map(this.owners);

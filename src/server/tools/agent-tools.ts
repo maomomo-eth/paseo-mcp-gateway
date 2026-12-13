@@ -21,6 +21,15 @@ export function agentTools(add: Register, bridge: Bridge) {
     "在授权项目中启动 Agent。未指定模式时省略 modeId，由网关应用默认模式。",
     {
       projectId: idSchema,
+      workspaceId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(
+          "使用 paseo_list_workspaces 返回的同项目工作区 ID，在其中新建独立 Agent。不能与 worktree: true 同用。",
+        ),
       provider: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
       model: z.string().min(1).max(200).optional(),
       modeId: z

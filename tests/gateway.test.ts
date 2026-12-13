@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { once } from "node:events";
+import { createPaseoApi } from "@getpaseo/client";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Gateway } from "../src/server/mcp-server";
@@ -109,6 +110,49 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
   await client.connect(
     new StreamableHTTPClientTransport(url, { requestInit: { headers } }),
   );
+  await t.test("MCP 声明公网图标，PNG 和 favicon 无需令牌即可读取", async () => {
+    const info = client.getServerVersion();
+    assert.equal(info?.title, "Paseo MCP Gateway");
+    assert.deepEqual(info.icons, [
+      { src: origin + "/icon.png", mimeType: "image/png", sizes: ["256x256"] },
+    ]);
+    const icon = await fetch(new URL("/icon.png", url));
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get("content-type"), "image/png");
+    const png = Buffer.from(await icon.arrayBuffer());
+    assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    assert.equal(png.readUInt32BE(16), 256);
+    assert.equal(png.readUInt32BE(20), 256);
+    const favicon = await fetch(new URL("/favicon.ico", url));
+    assert.equal(favicon.status, 200);
+    assert.equal(favicon.headers.get("content-type"), "image/x-icon");
+    const ico = Buffer.from(await favicon.arrayBuffer());
+    assert.equal(ico.subarray(0, 6).toString("hex"), "000001000100");
+    assert.equal(ico.readUInt32LE(14), png.length);
+    assert.deepEqual(ico.subarray(ico.readUInt32LE(18)), png);
+  });
+  await t.test("Gemini 网页可跨域读取图标，不允许其他来源或携带凭据", async () => {
+    const Origin = "https://gemini.google.com";
+    for (const path of ["/icon.png", "/favicon.ico"]) {
+      const target = new URL(path, url);
+      const preflight = await fetch(target, {
+        method: "OPTIONS",
+        headers: { Origin, "Access-Control-Request-Method": "GET" },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), Origin);
+      assert.equal(preflight.headers.get("access-control-allow-methods"), "GET, HEAD");
+      const image = await fetch(target, { headers: { Origin } });
+      assert.equal(image.status, 200);
+      assert.equal(image.headers.get("access-control-allow-origin"), Origin);
+      assert.equal(image.headers.has("access-control-allow-credentials"), false);
+      const denied = await fetch(target, {
+        headers: { Origin: "https://example.org" },
+      });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.headers.has("access-control-allow-origin"), false);
+    }
+  });
   const { tools } = await client.listTools();
   assert.equal(tools.length, 23);
   for (const name of [
@@ -258,6 +302,44 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     assert.equal(result.output, "Mock: external");
     assert.equal(result.managedByGateway, false);
     await call("paseo_send_prompt", { agentId, prompt: "next" }, true);
+    const reuse = {
+      ...pid,
+      provider: "mock",
+      prompt: "independent",
+      workspaceId: workspaces[0].workspaceId,
+    };
+    await call("paseo_spawn_agent", { ...reuse, workspaceId: " " }, true);
+    assert.match(
+      await call(
+        "paseo_spawn_agent",
+        { ...reuse, workspaceId: "w".repeat(201) },
+        true,
+      ),
+      /参数无效：workspaceId/,
+    );
+    assert.match(
+      await call(
+        "paseo_spawn_agent",
+        { ...reuse, workspaceId: "w".repeat(200) },
+        true,
+      ),
+      /工作区不存在或未授权/,
+    );
+    await call("paseo_spawn_agent", { ...reuse, workspaceId: "missing" }, true);
+    await assert.rejects(
+      adapter.spawn(linked, {
+        provider: "mock",
+        prompt: "standalone",
+        workspaceId: "missing",
+      }),
+      /工作区不存在或未授权/,
+    );
+    await call("paseo_spawn_agent", { ...reuse, worktree: true }, true);
+    const spawned = await call("paseo_spawn_agent", reuse);
+    assert.notEqual(spawned.agentId, agentId);
+    assert.equal((await adapter.describe(spawned.agentId))?.cwd, linked);
+    assert.deepEqual(await call("paseo_list_workspaces", pid), workspaces);
+    assert.equal((await call("paseo_wait_agent", spawned)).managedByGateway, true);
     const initial = store.config;
     store.save(
       store.validate({
@@ -276,6 +358,7 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
     assert.equal((await call("git_worktree_list", pid)).worktrees.length, 1);
     assert.deepEqual(await call("paseo_list_agents", pid), []);
     assert.deepEqual(await call("paseo_list_workspaces", {}), []);
+    await call("paseo_spawn_agent", reuse, true);
     await call("paseo_get_agent_status", { agentId }, true);
     store.save(
       store.validate({
@@ -635,6 +718,174 @@ test("迁移旧配置，不再生成本地认证信息", (t) => {
   for (const key of ["authToken", "port", "host"])
     assert.ok(!(key in saved.server));
   assert.equal(fs.existsSync(path.join(dir, "admin.token")), false);
+});
+
+test("Paseo SDK 按工作区创建独立 Agent，拒绝跨项目和模式查询期间的目录变更", async (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "repo");
+  const cwd = path.join(root, "sub");
+  const other = path.join(dir, "other");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(other);
+  const store = new Store(path.join(dir, "private"));
+  store.save(store.validate({
+    server: {},
+    projects: [root, other].map((rootPath) => ({
+      id: path.basename(rootPath),
+      name: path.basename(rootPath),
+      rootPath,
+      permissions: { allowAgentOrchestration: true },
+      allowedModes: ["review"],
+    })),
+  }));
+  const workspace = { id: "w", workspaceDirectory: cwd, projectRootPath: root };
+  let current: typeof workspace | null = null;
+  let move = false;
+  let revokeDuringRefresh = false;
+  const requests: unknown[] = [];
+  const api = createPaseoApi({
+    getLastServerInfoMessage: () => null,
+    findWorkspace: async (id: string) => {
+      assert.equal(id, workspace.id);
+      if (revokeDuringRefresh) {
+        store.save(
+          store.validate({
+            server: {},
+            projects: store.config.projects.map((p) =>
+              p.id === "repo" ? { ...p, permissions: {} } : p,
+            ),
+          }),
+        );
+      }
+      return current;
+    },
+    listAvailableProviders: async () => ({
+      providers: [{ provider: "mock", available: true }],
+    }),
+    listProviderModels: async () => ({ models: [{ id: "echo" }] }),
+    listProviderModes: async (_: string, opts?: { cwd: string }) => {
+      if (opts) {
+        assert.equal(opts.cwd, cwd);
+        if (move) current = { ...workspace, workspaceDirectory: root };
+      }
+      return { modes: [{ id: "review" }] };
+    },
+    createAgent: async (input: unknown) => {
+      requests.push(input);
+      return { id: "new-" + requests.length };
+    },
+    fetchAgent: async () => null,
+  } as unknown as Parameters<typeof createPaseoApi>[0]);
+  const bridge = new Bridge(
+    new Sandbox(() => store.config, store.dir),
+    new PaseoAdapter(() => api),
+  );
+  const task = {
+    provider: "mock",
+    prompt: "check",
+    modeId: "review",
+    workspaceId: workspace.id,
+  };
+  for (current of [
+    null,
+    { ...workspace, id: "different" },
+    { ...workspace, projectRootPath: other },
+    { ...workspace, workspaceDirectory: other },
+  ]) {
+    await assert.rejects(bridge.spawn("repo", task), /工作区不存在或未授权/);
+  }
+  current = workspace;
+  move = true;
+  await assert.rejects(bridge.spawn("repo", task), /工作区目录已变更/);
+  assert.deepEqual(requests, []);
+  current = workspace;
+  move = false;
+  assert.deepEqual(await bridge.spawn("repo", task), { agentId: "new-1" });
+  const withoutMode = {
+    provider: task.provider,
+    prompt: task.prompt,
+    workspaceId: task.workspaceId,
+  };
+  assert.deepEqual(await bridge.spawn("repo", withoutMode), {
+    agentId: "new-2",
+  });
+  revokeDuringRefresh = true;
+  await assert.rejects(bridge.spawn("repo", withoutMode), /未授权/);
+  assert.deepEqual(requests, [
+    {
+      workspaceId: workspace.id,
+      config: { provider: "mock", model: "echo", modeId: "review", cwd },
+      initialPrompt: task.prompt,
+    },
+    {
+      workspaceId: workspace.id,
+      config: { provider: "mock", model: "echo", cwd },
+      initialPrompt: task.prompt,
+    },
+  ]);
+});
+
+test("空公网配置不抛错且 /register 拒绝日志去重不回显原值", async (t) => {
+  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  const gwEmpty = new Gateway(store, new MockAdapter());
+  const makeServer = (
+    gwEmpty as unknown as {
+      makeServer(
+        track: (
+          id: string | number,
+          signal: AbortSignal,
+        ) => { signal: AbortSignal; cleanup: () => void },
+      ): unknown;
+    }
+  ).makeServer;
+  assert.doesNotThrow(() =>
+    makeServer((_id, signal) => ({ signal, cleanup() {} })),
+  );
+
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const addr = probe.address();
+  assert.ok(addr && typeof addr !== "string");
+  probe.close();
+  await once(probe, "close");
+
+  store.save(
+    store.validate({
+      server: {
+        ...store.config.server,
+        proxyPort: addr.port,
+        publicOrigin: origin,
+      },
+    }),
+  );
+  const gateway = new Gateway(store, new MockAdapter());
+  t.after(() => gateway.stop());
+  await gateway.start();
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.warn = origWarn;
+  });
+
+  const { send } = oauthClient(addr.port, gateway);
+  for (let i = 0; i < 3; i++) {
+    const res = await send(
+      "/register",
+      { redirect_uris: ["https://evil.example.org/cb"] },
+      { Origin: "https://evil.example.org" },
+    );
+    assert.equal(res.status, 403);
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Origin/);
+  assert.doesNotMatch(warnings[0], /evil\.example\.org/);
 });
 
 test("PaseoAdapter 项目级模式查询失败拒绝与异步撤权竞态防护", async (t) => {

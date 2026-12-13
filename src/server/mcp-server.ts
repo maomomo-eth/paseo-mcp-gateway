@@ -85,8 +85,24 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit) {
   gitTools(add, box);
   agentTools(add, bridge);
   return (track: TrackRequest) => {
+    const publicOrigin = box.config().server.publicOrigin;
     const server = new Server(
-      { name: "paseo-mcp-gateway", version: "1.0.0" },
+      {
+        name: "paseo-mcp-gateway",
+        title: "Paseo MCP Gateway",
+        version: "1.0.0",
+        ...(publicOrigin
+          ? {
+              icons: [
+                {
+                  src: new URL("/icon.png", publicOrigin).href,
+                  mimeType: "image/png",
+                  sizes: ["256x256"],
+                },
+              ],
+            }
+          : {}),
+      },
       { capabilities: { tools: {} } },
     );
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
