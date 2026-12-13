@@ -58,6 +58,7 @@ export class GeminiOAuth implements OAuthServerProvider {
   constructor(
     readonly origin: string,
     private readonly store: Store,
+    private readonly onSessionChange?: (previousAccessHash?: string) => void,
   ) {
     this.resource = new URL("/mcp", origin);
   }
@@ -70,8 +71,10 @@ export class GeminiOAuth implements OAuthServerProvider {
     return this.pairing;
   }
   revoke() {
+    const prev = this.store.getSession()?.accessHash;
     this.store.saveSession();
     this.clearPending();
+    if (prev) this.onSessionChange?.(prev);
   }
   clearPending() {
     this.pairing = undefined;
@@ -254,6 +257,7 @@ export class GeminiOAuth implements OAuthServerProvider {
     const access = token(),
       refresh = token();
     const expiresAt = Math.min(t + 3600, limit);
+    const prev = this.store.getSession()?.accessHash;
     this.store.saveSession({
       origin: this.origin,
       port: this.store.config.server.proxyPort,
@@ -271,6 +275,7 @@ export class GeminiOAuth implements OAuthServerProvider {
       expiresAt,
       refreshUntil,
     });
+    if (prev) this.onSessionChange?.(prev);
     return {
       access_token: access,
       refresh_token: refresh,

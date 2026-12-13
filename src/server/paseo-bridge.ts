@@ -146,8 +146,12 @@ export class PaseoAdapter implements PaseoHostAdapter {
       const modesResult = await this.api()
         .providers.listModes(provider, { cwd })
         .catch(() => null);
+      const hasError =
+        !!modesResult &&
+        "error" in modesResult &&
+        Boolean((modesResult as { error?: unknown }).error);
       const availableModes = modesResult?.modes?.map((m) => m.id);
-      if (!availableModes || !availableModes.includes(t.modeId))
+      if (hasError || !availableModes || !availableModes.includes(t.modeId))
         throw new Denied("模式不可用");
     }
     beforeCreate?.();
@@ -284,6 +288,7 @@ export class Bridge {
   constructor(
     private box: Sandbox,
     private adapter: PaseoHostAdapter,
+    private sessionToken: () => string | undefined = () => "standalone",
   ) {
     this.file = path.join(box.dataDir, "agents.json");
     try {
@@ -400,8 +405,21 @@ export class Bridge {
     )
       throw new Denied("Agent 并发已满");
   }
-  spawn(projectId: string, task: Task) {
+  private captureSession(signal?: AbortSignal) {
+    if (signal?.aborted) throw new Denied("请求已取消");
+    const token = this.sessionToken();
+    if (!token) throw new Denied("授权已失效");
+    return token;
+  }
+  private assertSession(expected: string, signal?: AbortSignal) {
+    if (signal?.aborted) throw new Denied("请求已取消");
+    const current = this.sessionToken();
+    if (!current || current !== expected) throw new Denied("授权已失效");
+  }
+  async spawn(projectId: string, task: Task, signal?: AbortSignal) {
+    const expected = this.captureSession(signal);
     return this.schedule(async () => {
+      this.assertSession(expected, signal);
       const { rootPath: root, defaultModes } = this.box.project(
         projectId,
         "allowAgentOrchestration",
@@ -417,6 +435,7 @@ export class Bridge {
       this.check(owner);
       await this.reserve();
       const verifyBeforeCreate = () => {
+        this.assertSession(expected, signal);
         const current = this.check(owner);
         if (
           !task.modeId &&
@@ -451,11 +470,14 @@ export class Bridge {
       return { agentId };
     });
   }
-  send(id: string, prompt: string) {
+  async send(id: string, prompt: string, signal?: AbortSignal) {
+    const expected = this.captureSession(signal);
     return this.schedule(async () => {
+      this.assertSession(expected, signal);
       this.owner(id);
       await this.reserve(id);
       const agent = await this.lookup(id);
+      this.assertSession(expected, signal);
       this.authorize(agent);
       await this.adapter.send(id, prompt);
       this.active.add(id);

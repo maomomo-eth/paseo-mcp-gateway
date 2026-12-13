@@ -274,7 +274,8 @@ test("OAuth 元数据一致性、密钥有效期上限与并发停止保护", as
 
   await t.test("stop() 与并发 update() 交错后不残留监听且拒绝后续更新", async () => {
     const gwPort1 = await freePort();
-    const gwPort2 = await freePort();
+    let gwPort2 = await freePort();
+    while (gwPort2 === gwPort1) gwPort2 = await freePort();
     const gwStore = new Store(root);
     const gw = new Gateway(gwStore, new MockAdapter());
     const cfg1 = {
@@ -290,11 +291,58 @@ test("OAuth 元数据一致性、密钥有效期上限与并发停止保护", as
       ...cfg1,
       server: { ...cfg1.server, proxyPort: gwPort2 },
     };
-    // 先建立真实监听，再交错触发换端口更新与 stop()，验证两个端口均不会残留占用。
+    // 先建立真实监听，再在第二次换端口 listen() 真正进入后触发 stop()，验证两个端口均不会残留占用。
+    const internal = gw as unknown as {
+      listen(port: number): Promise<unknown>;
+    };
+    const origListen = internal.listen.bind(gw);
+    let listenCalls = 0;
+    let enteredSecondListen!: () => void;
+    let failSecondListen!: (err: unknown) => void;
+    const secondListenEntered = new Promise<void>((resolve, reject) => {
+      enteredSecondListen = resolve;
+      failSecondListen = reject;
+    });
+    let releaseSecondListen!: () => void;
+    const secondListenReleased = new Promise<void>((resolve) => {
+      releaseSecondListen = resolve;
+    });
+    internal.listen = async (targetPort: number) => {
+      listenCalls++;
+      try {
+        const server = await origListen(targetPort);
+        if (listenCalls === 2) {
+          enteredSecondListen();
+          await secondListenReleased;
+        }
+        return server;
+      } catch (err) {
+        if (listenCalls === 2) failSecondListen(err);
+        throw err;
+      }
+    };
     assert.equal((await gw.update(cfg1)).running, true);
     const updating = gw.update(cfg2);
-    const stopping = gw.stop();
-    await Promise.allSettled([updating, stopping]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        secondListenEntered,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("等待第二次监听超时")),
+            5000,
+          );
+        }),
+      ]);
+      const stopping = gw.stop();
+      releaseSecondListen();
+      await Promise.allSettled([updating, stopping]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      releaseSecondListen();
+      await Promise.allSettled([updating, gw.stop()]);
+    }
+    assert.equal(listenCalls, 2);
     assert.equal(gw.state().running, false);
     await assert.rejects(() => gw.update(cfg2), /已停止/);
     for (const checkPort of [gwPort1, gwPort2]) {

@@ -30,13 +30,13 @@ export function agentTools(add: Register, bridge: Bridge) {
       prompt,
       worktree: z.boolean().optional(),
     },
-    ({ projectId, ...task }) => bridge.spawn(projectId, task),
+    ({ projectId, ...task }, signal) => bridge.spawn(projectId, task, signal),
   );
   add(
     "paseo_send_prompt",
     "仅向本网关管理的 Agent 追加指令，当前任务不中断",
     { agentId, prompt },
-    (a) => bridge.send(a.agentId, a.prompt),
+    (a, signal) => bridge.send(a.agentId, a.prompt, signal),
   );
   add("paseo_get_agent_status", "查询当前状态与最新输出", { agentId }, (a) =>
     bridge.status(a.agentId),

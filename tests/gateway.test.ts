@@ -13,7 +13,7 @@ import { Bridge, MockAdapter, PaseoAdapter } from "../src/server/paseo-bridge";
 import { Sandbox } from "../src/server/sandbox";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { createServer, request } from "node:http";
-import { oauthClient, host, origin } from "./oauth";
+import { oauthClient, host, origin, resource } from "./oauth";
 
 test("真实 HTTP、MCP 和 Git 集成", async (t) => {
   const dir = fs.mkdtempSync(path.resolve(".integration-"));
@@ -662,8 +662,13 @@ test("PaseoAdapter 项目级模式查询失败拒绝与异步撤权竞态防护"
   saveModes(["codex/auto-review"]);
 
   let failProjectModes = true;
+  let errorPayloadDuringModes = false;
   let revokeDuringModes = false;
+  let replaceSessionDuringModes = false;
+  let abortController: AbortController | undefined;
+  let sessionToken: string | undefined = "session-1";
   let created = 0;
+  let sent = 0;
   const fakePaseo = {
     providers: {
       listAvailable: async () => ({
@@ -675,7 +680,11 @@ test("PaseoAdapter 项目级模式查询失败拒绝与异步撤权竞态防护"
       listModes: async (_provider: string, opts?: { cwd?: string }) => {
         if (opts?.cwd) {
           if (failProjectModes) throw new Error("project listModes failed");
+          if (errorPayloadDuringModes)
+            return { error: "mode probe failed", modes: [{ id: "auto-review" }] };
           if (revokeDuringModes) saveModes([]);
+          if (replaceSessionDuringModes) sessionToken = "session-2";
+          if (abortController) abortController.abort();
         }
         return { modes: [{ id: "auto-review" }] };
       },
@@ -685,37 +694,439 @@ test("PaseoAdapter 项目级模式查询失败拒绝与异步撤权竞态防护"
         created++;
         return { id: "agent-1" };
       },
+      ref: () => ({
+        refresh: async () => ({
+          agent: {
+            id: "agent-1",
+            cwd: root,
+            provider: "codex",
+            model: "gpt-6.3-astra",
+            currentModeId: "auto-review",
+            status: "idle",
+            pendingPermissions: [],
+          },
+        }),
+        send: async () => {
+          sent++;
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
     },
   } as unknown as PluginHandlerContext["paseo"];
 
   const box = new Sandbox(() => store.config, store.dir);
-  const bridge = new Bridge(box, new PaseoAdapter(() => fakePaseo));
-
-  // 1. 项目级 listModes(provider, { cwd }) 失败时，即使全局列表包含该模式，也必须直接拒绝。
-  await assert.rejects(
-    () =>
-      bridge.spawn("test", {
-        provider: "codex",
-        model: "gpt-6.3-astra",
-        modeId: "auto-review",
-        prompt: "check",
-      }),
-    /模式不可用/,
+  const bridge = new Bridge(
+    box,
+    new PaseoAdapter(() => fakePaseo),
+    () => sessionToken,
   );
+  const task = {
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    modeId: "auto-review",
+    prompt: "check",
+  };
+
+  // 1. 项目级 listModes(provider, { cwd }) 抛错时，即使全局列表包含该模式，也必须直接拒绝。
+  await assert.rejects(() => bridge.spawn("test", task), /模式不可用/);
   assert.equal(created, 0);
 
-  // 2. 异步查询项目模式期间撤销白名单，create() 前二次校验必须阻断创建。
+  // 2. 项目级 listModes 返回对象含 error 字段时（即便同时带 modes），也必须直接拒绝。
   failProjectModes = false;
-  revokeDuringModes = true;
+  errorPayloadDuringModes = true;
+  await assert.rejects(() => bridge.spawn("test", task), /模式不可用/);
+  assert.equal(created, 0);
+  errorPayloadDuringModes = false;
+
+  // 3. 异步查询项目模式期间请求被取消（AbortSignal），create() 前二次校验必须阻断创建。
+  abortController = new AbortController();
   await assert.rejects(
-    () =>
-      bridge.spawn("test", {
-        provider: "codex",
-        model: "gpt-6.3-astra",
-        modeId: "auto-review",
-        prompt: "check",
-      }),
-    /未授权使用指定模式/,
+    () => bridge.spawn("test", task, abortController!.signal),
+    /请求已取消/,
   );
   assert.equal(created, 0);
+  abortController = undefined;
+
+  // 4. 异步查询项目模式期间旧会话被撤销并替换为新会话，旧请求仍必须失效。
+  replaceSessionDuringModes = true;
+  await assert.rejects(() => bridge.spawn("test", task), /授权已失效/);
+  assert.equal(created, 0);
+  replaceSessionDuringModes = false;
+
+  // 5. 异步查询项目模式期间撤销白名单，create() 前二次校验必须阻断创建。
+  revokeDuringModes = true;
+  await assert.rejects(() => bridge.spawn("test", task), /未授权使用指定模式/);
+  assert.equal(created, 0);
+  revokeDuringModes = false;
+
+  // 6. 正常创建后，若 send() 异步检查期间发生会话替换或取消，也不得写入宿主。
+  saveModes(["codex/auto-review"]);
+  const { agentId } = await bridge.spawn("test", task);
+  assert.equal(created, 1);
+  const sendAbort = new AbortController();
+  sendAbort.abort();
+  await assert.rejects(
+    () => bridge.send(agentId, "follow-up", sendAbort.signal),
+    /请求已取消/,
+  );
+  assert.equal(sent, 0);
+  const pendingSend = bridge.send(agentId, "follow-up");
+  sessionToken = "session-3";
+  await assert.rejects(() => pendingSend, /授权已失效/);
+  assert.equal(sent, 0);
+});
+
+test("跨 HTTP 请求的 MCP notifications/cancelled、批次隔离与 OAuth 刷新/撤销取消链路", async (t) => {
+  const root = fs.mkdtempSync(path.resolve(".integration-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  const store = new Store(path.join(root, "private"));
+  const portProbe = createServer().listen(0, "127.0.0.1");
+  await once(portProbe, "listening");
+  const addr = portProbe.address();
+  assert.ok(addr && typeof addr !== "string");
+  portProbe.close();
+  await once(portProbe, "close");
+
+  store.save(
+    store.validate({
+      server: {
+        ...store.config.server,
+        proxyPort: addr.port,
+        publicOrigin: origin,
+      },
+      projects: [
+        {
+          id: "test",
+          name: "test",
+          rootPath: repo,
+          allowedProviders: ["mock"],
+          allowedModes: ["auto-review"],
+          permissions: { allowAgentOrchestration: true },
+        },
+      ],
+    }),
+  );
+
+  const defer = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  let spawnEntered = defer();
+  let spawnReleased = defer();
+  let spawnFinished = defer();
+  let listGate:
+    | {
+        entered: ReturnType<typeof defer>;
+        released: ReturnType<typeof defer>;
+        finished: ReturnType<typeof defer>;
+      }
+    | undefined;
+  let listCompleted = 0;
+  let hostWrites = 0;
+  let beforeCreateError: unknown;
+  const resetSpawnGates = () => {
+    spawnEntered = defer();
+    spawnReleased = defer();
+    spawnFinished = defer();
+    beforeCreateError = undefined;
+  };
+  class SlowMockAdapter extends MockAdapter {
+    override async list() {
+      const gate = listGate;
+      if (gate) {
+        gate.entered.resolve();
+        await gate.released.promise;
+        listCompleted++;
+        gate.finished.resolve();
+      }
+      return super.list();
+    }
+    override async spawn(
+      cwd: string,
+      task: Parameters<MockAdapter["spawn"]>[1],
+      beforeCreate?: () => void,
+    ) {
+      spawnEntered.resolve();
+      await spawnReleased.promise;
+      try {
+        beforeCreate?.();
+      } catch (err) {
+        beforeCreateError = err;
+        throw err;
+      } finally {
+        spawnFinished.resolve();
+      }
+      hostWrites++;
+      return super.spawn(cwd, task, beforeCreate);
+    }
+  }
+  const gateway = new Gateway(store, new SlowMockAdapter());
+  t.after(async () => {
+    spawnReleased.resolve();
+    listGate?.released.resolve();
+    await gateway.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await gateway.start();
+
+  const { send, authorize } = oauthClient(addr.port, gateway);
+  const auth1 = await authorize();
+  const postMcp = (
+    payload: object,
+    token = auth1.access_token,
+    accept = "application/json, text/event-stream",
+  ) =>
+    send("/mcp", payload, {
+      Authorization: "Bearer " + token,
+      Accept: accept,
+    });
+  const spawnCallPayload = (id: string | number) => ({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: {
+      name: "paseo_spawn_agent",
+      arguments: {
+        projectId: "test",
+        provider: "mock",
+        modeId: "auto-review",
+        prompt: "slow task",
+      },
+    },
+  });
+  const waitWithTimeout = async <T>(p: Promise<T>, label: string) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        p,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(label + "超时")), 5000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  // 1. 不合规 Accept 头（HTTP 406）的取消通知不得提前取消目标请求；合规取消通知应取消目标且零写入。
+  const req1 = postMcp(spawnCallPayload("req-cancel-1"));
+  await waitWithTimeout(
+    Promise.race([
+      spawnEntered.promise,
+      req1.then((res) => {
+        throw new Error(`tools/call 提前结束: HTTP ${res.status} ${res.body}`);
+      }),
+    ]),
+    "等待进入 spawn #1",
+  );
+  const badCancel = await postMcp(
+    {
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: "req-cancel-1", reason: "invalid accept" },
+    },
+    auth1.access_token,
+    "text/plain",
+  );
+  assert.equal(badCancel.status, 406);
+  const goodCancel = await postMcp({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: "req-cancel-1", reason: "user cancelled" },
+  });
+  assert.ok(goodCancel.status >= 200 && goodCancel.status < 300);
+  spawnReleased.resolve();
+  await waitWithTimeout(
+    Promise.all([req1.catch(() => undefined), spawnFinished.promise]),
+    "等待取消后收尾 #1",
+  );
+  assert.match(String(beforeCreateError), /请求已取消/);
+  assert.equal(hostWrites, 0);
+
+  // 2. 同一 HTTP 批次中仅取消第一个调用，不得误杀同批次第二个调用；
+  //    同时验证不合规 Accept、带 id 的取消请求和非法 reason 类型均不会触发取消，且批次 HTTP 响应在限时内正常结束。
+  resetSpawnGates();
+  listGate = { entered: defer(), released: defer(), finished: defer() };
+  const batchReq = postMcp([
+    spawnCallPayload("req-batch-1"),
+    {
+      jsonrpc: "2.0",
+      id: "req-batch-2",
+      method: "tools/call",
+      params: { name: "paseo_list_providers", arguments: {} },
+    },
+  ]);
+  await waitWithTimeout(
+    Promise.all([spawnEntered.promise, listGate.entered.promise]),
+    "等待批次两个调用同时进入",
+  );
+  const badAcceptCancel = await postMcp(
+    {
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: "req-batch-2", reason: "invalid accept" },
+    },
+    auth1.access_token,
+    "text/plain",
+  );
+  assert.equal(badAcceptCancel.status, 406);
+  const badIdCancel = await postMcp({
+    jsonrpc: "2.0",
+    id: "cancel-with-id",
+    method: "notifications/cancelled",
+    params: { requestId: "req-batch-2", reason: "must not be request" },
+  });
+  assert.match(badIdCancel.body, /-32601/);
+  const badReasonCancel = await postMcp({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: "req-batch-2", reason: 123 },
+  });
+  assert.ok(badReasonCancel.status >= 200 && badReasonCancel.status < 500);
+  const batchCancel = await postMcp({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: "req-batch-1", reason: "cancel first only" },
+  });
+  assert.ok(batchCancel.status >= 200 && batchCancel.status < 300);
+  spawnReleased.resolve();
+  listGate.released.resolve();
+  const [, , batchRes] = await waitWithTimeout(
+    Promise.all([spawnFinished.promise, listGate.finished.promise, batchReq]),
+    "等待批次两个调用与 HTTP 响应收尾",
+  );
+  assert.equal(batchRes.status, 200);
+  assert.match(batchRes.body, /"id":"req-batch-2"/);
+  assert.match(batchRes.body, /auto-review/);
+  assert.match(String(beforeCreateError), /请求已取消/);
+  assert.equal(hostWrites, 0);
+  assert.equal(listCompleted, 1);
+  listGate = undefined;
+
+  // 2b. 同一 POST 内同时发送两个工具调用与取消通知，未取消的第二个调用结果不能丢失且 HTTP 正常收尾。
+  resetSpawnGates();
+  listGate = { entered: defer(), released: defer(), finished: defer() };
+  const samePostBatchReq = postMcp([
+    spawnCallPayload("req-same-1"),
+    {
+      jsonrpc: "2.0",
+      id: "req-same-2",
+      method: "tools/call",
+      params: { name: "paseo_list_providers", arguments: {} },
+    },
+    {
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: "req-same-1", reason: "same post cancel" },
+    },
+  ]);
+  await waitWithTimeout(listGate.entered.promise, "等待同 POST 第二个调用进入");
+  spawnReleased.resolve();
+  listGate.released.resolve();
+  const [, samePostRes] = await waitWithTimeout(
+    Promise.all([listGate.finished.promise, samePostBatchReq]),
+    "等待同 POST 批次收尾",
+  );
+  assert.equal(samePostRes.status, 200);
+  assert.match(samePostRes.body, /"id":"req-same-2"/);
+  assert.doesNotMatch(samePostRes.body, /"id":"req-same-1"/);
+  assert.equal(hostWrites, 0);
+  listGate = undefined;
+
+  // 2c. 同一 POST 内取消非工具请求（ping）并保留工具调用，HTTP 应在限时内正常收尾且只返回工具调用结果。
+  const nonToolBatchRes = await waitWithTimeout(
+    postMcp([
+      { jsonrpc: "2.0", id: "ping-1", method: "ping" },
+      {
+        jsonrpc: "2.0",
+        id: "req-after-ping",
+        method: "tools/call",
+        params: { name: "paseo_list_providers", arguments: {} },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: "ping-1", reason: "cancel ping" },
+      },
+    ]),
+    "等待非工具请求取消后的批次收尾",
+  );
+  assert.equal(nonToolBatchRes.status, 200);
+  assert.match(nonToolBatchRes.body, /"id":"req-after-ping"/);
+  assert.doesNotMatch(nonToolBatchRes.body, /"id":"ping-1"/);
+
+  // 2d. 请求 ID 为 0 或空字符串 "" 时，跨 POST 取消后不得返回该请求的响应且零宿主写入。
+  for (const falsyId of [0, ""] as const) {
+    resetSpawnGates();
+    const falsyReq = postMcp(spawnCallPayload(falsyId));
+    await waitWithTimeout(spawnEntered.promise, `等待进入 falsy id (${String(falsyId)})`);
+    const falsyCancel = await postMcp({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: falsyId, reason: "cancel falsy id" },
+    });
+    assert.ok(falsyCancel.status >= 200 && falsyCancel.status < 300);
+    spawnReleased.resolve();
+    const [falsyRes] = await waitWithTimeout(
+      Promise.all([falsyReq, spawnFinished.promise]),
+      `等待 falsy id (${String(falsyId)}) 取消收尾`,
+    );
+    assert.equal(falsyRes.status, 200);
+    assert.doesNotMatch(
+      falsyRes.body,
+      new RegExp(`"id":${JSON.stringify(falsyId)}`),
+    );
+    assert.match(String(beforeCreateError), /请求已取消/);
+    assert.equal(hostWrites, 0);
+  }
+
+  // 3. OAuth /token 刷新替换旧会话时，必须联动取消旧会话的在途请求。
+  resetSpawnGates();
+  const reqRefresh = postMcp(spawnCallPayload("req-refresh-1"));
+  await waitWithTimeout(spawnEntered.promise, "等待进入 spawn #3");
+  const refreshed = await send(
+    "/token",
+    new URLSearchParams({
+      client_id: auth1.client_id,
+      client_secret: auth1.client_secret,
+      grant_type: "refresh_token",
+      refresh_token: auth1.refresh_token,
+      resource,
+    }),
+  );
+  assert.equal(refreshed.status, 200);
+  const refreshedToken = JSON.parse(refreshed.body).access_token as string;
+  spawnReleased.resolve();
+  await waitWithTimeout(
+    Promise.all([reqRefresh.catch(() => undefined), spawnFinished.promise]),
+    "等待刷新后旧请求收尾",
+  );
+  assert.match(String(beforeCreateError), /请求已取消|授权已失效/);
+  assert.equal(hostWrites, 0);
+
+  // 4. OAuth /revoke 撤销新令牌时，必须联动取消该会话的在途请求。
+  resetSpawnGates();
+  const reqRevoke = postMcp(spawnCallPayload("req-revoke-1"), refreshedToken);
+  await waitWithTimeout(spawnEntered.promise, "等待进入 spawn #4");
+  const revoked = await send(
+    "/revoke",
+    new URLSearchParams({
+      client_id: auth1.client_id,
+      client_secret: auth1.client_secret,
+      token: refreshedToken,
+    }),
+  );
+  assert.equal(revoked.status, 200);
+  spawnReleased.resolve();
+  await waitWithTimeout(
+    Promise.all([reqRevoke.catch(() => undefined), spawnFinished.promise]),
+    "等待撤销后旧请求收尾",
+  );
+  assert.match(String(beforeCreateError), /请求已取消|授权已失效/);
+  assert.equal(hostWrites, 0);
 });
