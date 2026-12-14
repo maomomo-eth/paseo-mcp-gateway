@@ -836,6 +836,35 @@ test("11. 增量 context_pack（按任务/基线/快照、预算续读与撤销�
   assert.match(String(staleSnap.data), /快照/);
 });
 
+test("生命周期按工作树筛选，匿名后台检查结束前禁止建议清理", async (t) => {
+  const { port, tokens, runner } = await setupEnv(t);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await callTool(port, tokens.access_token, name, { projectId: "proj-a", ...args });
+    assert.equal(result.isError, false, String(result.data));
+    return result.data;
+  };
+  const { workspaceId } = await call("git_worktree_create", {
+    branchName: "feat/lifecycle", fromRef: "main",
+  });
+  const inspect = () => call("worktree_lifecycle", { workspaceIds: [workspaceId] });
+  const release = runner.holdNext();
+  const { checkId } = await call("project_run_check", {
+    workspaceId, check: "test", background: true,
+  });
+  try {
+    const during = await inspect();
+    assert.equal(during.summary.total, 1);
+    assert.equal(during.summary.manualCandidates, 0);
+    assert.equal(during.worktrees[0].workspaceId, workspaceId);
+    assert.deepEqual(during.worktrees[0].cleanupBlockers, ["active_check"]);
+  } finally {
+    release();
+  }
+  const final = await call("check_status", { workspaceId, checkId, waitMs: 5000 });
+  assert.equal(final.status, "passed");
+  assert.equal((await inspect()).summary.manualCandidates, 1);
+});
+
 test("12. 工作树只读冲突预测与生命周期巡检（不合并、不删除）", async (t) => {
   const { port, tokens, projA, gitA } = await setupEnv(t);
 
@@ -886,6 +915,13 @@ test("12. 工作树只读冲突预测与生命周期巡检（不合并、不删�
     projectId: "proj-a", taskId: t2.taskId, path: "only-a.txt", content: "modified-by-wt2\n",
   });
 
+  // 主工作树的任务未显式指定 workspaceId，也要按实际工作树过滤。
+  const mainTask = (await callTool(port, tokens.access_token, "task_create", {
+    projectId: "proj-a", goal: "主工作树冲突任务",
+  })).data;
+  await callTool(port, tokens.access_token, "fs_write_file", {
+    projectId: "proj-a", taskId: mainTask.taskId, path: "dup.txt", content: "main\n",
+  });
   const report = (await callTool(port, tokens.access_token, "worktree_conflict_predict", {
     projectId: "proj-a",
   })).data;
@@ -898,6 +934,22 @@ test("12. 工作树只读冲突预测与生命周期巡检（不合并、不删�
   assert.ok(kinds.has("cross_task_file_contention"));
   assert.ok(report.summary.confirmed >= 3);
   assert.ok(report.summary.potential >= 1);
+  const isDup = (c: { kind: string; path?: string }) =>
+    c.kind === "cross_task_file_contention" && c.path === "dup.txt";
+  assert.ok(report.conflicts.find(isDup).taskIds.includes(mainTask.taskId));
+
+  const workspaceIds = [wt1.workspaceId, wt2.workspaceId];
+  const scoped = (await callTool(port, tokens.access_token, "worktree_conflict_predict", {
+    projectId: "proj-a", workspaceIds,
+  })).data;
+  const dup = scoped.conflicts.find(isDup);
+  assert.deepEqual(new Set(dup.workspaces), new Set(workspaceIds));
+  assert.deepEqual(new Set(dup.taskIds), new Set([t1.taskId, t2.taskId]));
+  const single = (await callTool(port, tokens.access_token, "worktree_conflict_predict", {
+    projectId: "proj-a", workspaceIds: [wt1.workspaceId],
+  })).data;
+  assert.ok(!single.conflicts.some((c: { kind: string }) => c.kind === "cross_task_file_contention"));
+  assert.equal(single.summary.total, single.conflicts.length);
 
   // 工作树生命周期巡检：绝不自动清理或删除
   const lifecycle = (await callTool(port, tokens.access_token, "worktree_lifecycle", {

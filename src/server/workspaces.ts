@@ -118,6 +118,9 @@ export interface WorktreeLifecycleItem {
   head: string | null;
   main: boolean;
   lastActivityAt: number;
+  idleDays: number | null;
+  aheadOfMain: number | null;
+  cleanupBlockers: CleanupBlocker[];
   dirty: {
     hasUncommitted: boolean;
     staged: number;
@@ -135,6 +138,7 @@ export interface WorktreeLifecycleItem {
     | "keep_main"
     | "active_task"
     | "has_uncommitted_changes"
+    | "manual_review"
     | "safe_to_clean_manually";
   adviceNote: string;
 }
@@ -164,7 +168,7 @@ interface ScannedWorktree {
   changes: Map<string, FileChangeInfo>;
 }
 
-async function runReadOnlyGit(
+async function runWorkspaceGit(
   cwd: string,
   gitDir: string,
   args: string[],
@@ -291,7 +295,7 @@ async function scanWorktree(
 
     let head: string | null = null;
     try {
-      head = (await runReadOnlyGit(wt.rootPath, wt.gitDir, ["rev-parse", "--verify", "HEAD"])).trim();
+      head = (await runWorkspaceGit(wt.rootPath, wt.gitDir, ["rev-parse", "--verify", "HEAD"])).trim();
     } catch {
       head = null;
     }
@@ -299,14 +303,14 @@ async function scanWorktree(
     let branch: string | null = null;
     try {
       const b = (
-        await runReadOnlyGit(wt.rootPath, wt.gitDir, ["symbolic-ref", "--short", "HEAD"])
+        await runWorkspaceGit(wt.rootPath, wt.gitDir, ["symbolic-ref", "--short", "HEAD"])
       ).trim();
       branch = b || null;
     } catch {
       branch = null;
     }
 
-    const statusOut = await runReadOnlyGit(wt.rootPath, wt.gitDir, [
+    const statusOut = await runWorkspaceGit(wt.rootPath, wt.gitDir, [
       "status", "--porcelain=v1", "-z", "--no-renames", "-uall", "--ignore-submodules=all",
     ]);
     const staged: string[] = [];
@@ -348,7 +352,7 @@ async function scanWorktree(
     if (baseHead && head) {
       try {
         compareRef = (
-          await runReadOnlyGit(wt.rootPath, wt.gitDir, ["merge-base", baseHead, head])
+          await runWorkspaceGit(wt.rootPath, wt.gitDir, ["merge-base", baseHead, head])
         ).trim();
       } catch {
         compareRef = head;
@@ -359,7 +363,7 @@ async function scanWorktree(
 
     if (compareRef) {
       try {
-        const nameStatus = await runReadOnlyGit(wt.rootPath, wt.gitDir, [
+        const nameStatus = await runWorkspaceGit(wt.rootPath, wt.gitDir, [
           "diff", "--name-status", "--no-renames", "-z", compareRef,
         ]);
         const tokens = nameStatus.split("\0").filter(Boolean);
@@ -378,7 +382,7 @@ async function scanWorktree(
               : {}),
           });
         }
-        const diffOut = await runReadOnlyGit(wt.rootPath, wt.gitDir, [
+        const diffOut = await runWorkspaceGit(wt.rootPath, wt.gitDir, [
           "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-renames", compareRef,
         ]);
         const hunkMap = parseHunkRanges(diffOut);
@@ -427,7 +431,7 @@ export async function analyzeWorktreeConflicts(
   if (mainWt) {
     try {
       mainHead = (
-        await runReadOnlyGit(mainWt.rootPath, mainWt.gitDir, ["rev-parse", "--verify", "HEAD"])
+        await runWorkspaceGit(mainWt.rootPath, mainWt.gitDir, ["rev-parse", "--verify", "HEAD"])
       ).trim();
     } catch {
       mainHead = null;
@@ -440,7 +444,13 @@ export async function analyzeWorktreeConflicts(
   }
 
   const conflicts: WorktreeConflictItem[] = [];
-  const openTasks = tasks.board(projectId).filter((t) => t.status === "open");
+  const scannedIds = new Set(scanned.map((wt) => wt.workspaceId));
+  const openTasks = tasks.board(projectId).flatMap((task) => {
+    const workspaceId = task.workspaceId ?? mainWt?.workspaceId;
+    return task.status === "open" && workspaceId && scannedIds.has(workspaceId)
+      ? [{ ...task, workspaceId }]
+      : [];
+  });
 
   // 1. 基线漂移检测（工作树 HEAD 与主分支 HEAD 不一致，或与绑定任务基线漂移）
   for (const wt of scanned) {
@@ -448,7 +458,7 @@ export async function analyzeWorktreeConflicts(
       let diverged = false;
       try {
         const mb = (
-          await runReadOnlyGit(wt.rootPath, wt.gitDir, ["merge-base", mainHead, wt.head])
+          await runWorkspaceGit(wt.rootPath, wt.gitDir, ["merge-base", mainHead, wt.head])
         ).trim();
         diverged = mb !== mainHead;
       } catch {
@@ -464,8 +474,7 @@ export async function analyzeWorktreeConflicts(
       }
     }
     for (const t of openTasks) {
-      const boundId = t.workspaceId ?? mainWt?.workspaceId;
-      if (boundId === wt.workspaceId && t.baseline && wt.head && t.baseline !== wt.head) {
+      if (t.workspaceId === wt.workspaceId && t.baseline && wt.head && t.baseline !== wt.head) {
         conflicts.push({
           kind: "baseline_drift",
           severity: "potential",
@@ -543,10 +552,9 @@ export async function analyzeWorktreeConflicts(
   // 3. 跨任务同文件竞争
   const fileTasks = new Map<string, Array<{ taskId: string; workspaceId: string }>>();
   for (const t of openTasks) {
-    const wsId = t.workspaceId ?? mainWt?.workspaceId ?? "main";
     for (const f of t.changedFiles) {
       const list = fileTasks.get(f) ?? [];
-      list.push({ taskId: t.taskId, workspaceId: wsId });
+      list.push({ taskId: t.taskId, workspaceId: t.workspaceId });
       fileTasks.set(f, list);
     }
   }
@@ -584,77 +592,178 @@ export async function analyzeWorktreeConflicts(
   };
 }
 
-// P1.5 工作树生命周期巡检（只读，绝不自动清理或删除分支/文件）
+type LifecycleOptions = {
+  workspaceIds?: string[];
+  isWriting?: (root: string) => boolean;
+  isChecking?: (root: string) => boolean;
+};
+
+const blockerNotes = {
+  main: "主工作树不可清理",
+  active_task: "有未关闭任务",
+  active_write: "正在写入或持有写租约",
+  active_check: "有排队或运行中的检查",
+  locked: "Git 工作树已锁定",
+  git_operation: "Git 操作尚未结束",
+  detached: "工作树未绑定分支",
+  unmerged: "存在主工作树尚未包含的提交",
+  changes: "存在未提交或未跟踪的改动",
+  local_files: "存在被忽略或受限的本地内容",
+  skipped_index: "索引存在跳过检查的文件",
+  unknown: "无法完整核实工作树状态",
+};
+
+type CleanupBlocker = keyof typeof blockerNotes;
+
+// 不生成 diff 或读取文件正文。受限、被忽略的内容只影响清理判断，不暴露路径。
+async function inspectLocalState(
+  box: Sandbox,
+  projectId: string,
+  wt: Workspace & { workspaceId: string; main: boolean },
+  mainHead: string | null,
+) {
+  const blockers = new Set<CleanupBlocker>();
+  const dirty = { hasUncommitted: false, staged: 0, unstaged: 0, untracked: 0 };
+  let head: string | null = null;
+  let branch: string | null = null;
+  let aheadOfMain: number | null = null;
+  let lastActivityAt = 0;
+  const git = (args: string[]) => runWorkspaceGit(wt.rootPath, wt.gitDir, args);
+  const observe = (file: string) => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat) lastActivityAt = Math.max(lastActivityAt, Math.floor(stat.mtimeMs));
+  };
+
+  try {
+    observe(wt.rootPath);
+    observe(path.join(wt.gitDir, "HEAD"));
+    observe(path.join(wt.gitDir, "index"));
+    if (fs.existsSync(path.join(wt.gitDir, "locked"))) blockers.add("locked");
+    if (["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+      "rebase-apply", "sequencer", "BISECT_START"].some(f => fs.existsSync(path.join(wt.gitDir, f))))
+      blockers.add("git_operation");
+
+    const status = await git(["status", "--porcelain=v2", "--branch", "-z", "--no-renames",
+      "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"]);
+    for (const record of status.split("\0")) {
+      if (!record) continue;
+      if (record.startsWith("# branch.oid ")) {
+        const value = record.slice("# branch.oid ".length);
+        if (/^[a-f0-9]{40,64}$/.test(value)) head = value;
+      } else if (record.startsWith("# branch.head ")) {
+        const value = record.slice("# branch.head ".length);
+        if (value === "(detached)") blockers.add("detached");
+        else branch = value;
+      } else if (!record.startsWith("# ")) {
+        if (record.startsWith("! ")) {
+          blockers.add("local_files");
+          continue;
+        }
+        dirty.hasUncommitted = true;
+        // porcelain v2 的普通记录有 8 个固定字段，未合并记录有 10 个。
+        const fields = record.split(" ");
+        const skip = fields[0] === "?" ? 1 : fields[0] === "1" ? 8 : fields[0] === "u" ? 10 : 0;
+        if (!skip || fields.length <= skip) {
+          blockers.add("unknown");
+          continue;
+        }
+        const rel = fields.slice(skip).join(" ");
+        try {
+          const abs = box.validatePath(projectId, rel, "gitRead");
+          observe(abs);
+        } catch {
+          blockers.add("local_files");
+          continue;
+        }
+        blockers.add("changes");
+        if (fields[0] === "?") dirty.untracked++;
+        else {
+          if (fields[1][0] !== ".") dirty.staged++;
+          if (fields[1][1] !== ".") dirty.unstaged++;
+        }
+      }
+    }
+    if (!head || (!branch && !blockers.has("detached"))) blockers.add("unknown");
+    if (head && mainHead) {
+      aheadOfMain = head === mainHead ? 0 :
+        Number((await git(["rev-list", "--count", mainHead + ".." + head])).trim());
+      if (!Number.isSafeInteger(aheadOfMain)) blockers.add("unknown");
+      else if (aheadOfMain > 0) blockers.add("unmerged");
+    } else if (!wt.main) blockers.add("unknown");
+
+    if (!wt.main && !dirty.hasUncommitted) {
+      const index = await git(["ls-files", "-v", "-z"]);
+      if (index.split("\0").some(line => /^[a-zS] /.test(line))) blockers.add("skipped_index");
+    }
+  } catch {
+    blockers.add("unknown");
+  }
+  return { branch, head, aheadOfMain, lastActivityAt, dirty, blockers };
+}
+
 export async function inspectWorktreeLifecycle(
   box: Sandbox,
   projectId: string,
   tasks: Tasks,
-): Promise<{ projectId: string; worktrees: WorktreeLifecycleItem[] }> {
+  options: LifecycleOptions = {},
+) {
   const all = await listAuthorizedWorktrees(box, projectId);
-  const projectTasks = tasks.board(projectId);
-  const now = Date.now();
-  const items: WorktreeLifecycleItem[] = [];
-
-  for (const wt of all) {
-    const scanned = await scanWorktree(box, projectId, wt, null);
-    const bound = projectTasks
-      .filter((t) => (wt.main ? t.workspaceId === undefined || t.workspaceId === wt.workspaceId : t.workspaceId === wt.workspaceId))
-      .map((t) => ({
-        taskId: t.taskId,
-        goal: t.goal,
-        status: t.status,
-        updatedAt: t.updatedAt,
-        leaseActive: t.status === "open" && t.leaseUntil > now,
-      }));
-
-    let fsMtime = 0;
-    try {
-      fsMtime = Math.floor(fs.statSync(wt.rootPath).mtimeMs);
-    } catch {
-      fsMtime = 0;
-    }
-    const lastTaskTime = bound.reduce((max, t) => Math.max(max, t.updatedAt), 0);
-    const lastActivityAt = Math.max(fsMtime, lastTaskTime);
-
-    const hasUncommitted =
-      scanned.staged.length > 0 ||
-      scanned.unstaged.length > 0 ||
-      scanned.untracked.length > 0;
-    const hasOpenTask = bound.some((t) => t.status === "open");
-
-    let cleanupAdvice: WorktreeLifecycleItem["cleanupAdvice"];
-    let adviceNote: string;
-    if (wt.main) {
-      cleanupAdvice = "keep_main";
-      adviceNote = "主工作树不可清理";
-    } else if (hasOpenTask) {
-      cleanupAdvice = "active_task";
-      adviceNote = "存在未关闭的绑定任务，建议完成并关闭任务后再人工评估清理";
-    } else if (hasUncommitted) {
-      cleanupAdvice = "has_uncommitted_changes";
-      adviceNote = "存在未提交修改，严禁直接删除，请先人工审查或提交";
-    } else {
-      cleanupAdvice = "safe_to_clean_manually";
-      adviceNote = "无未关闭任务且工作区干净，可由用户按需人工执行 git worktree remove";
-    }
-
-    items.push({
-      workspaceId: wt.workspaceId,
-      branch: scanned.branch,
-      head: scanned.head,
-      main: wt.main,
-      lastActivityAt,
-      dirty: {
-        hasUncommitted,
-        staged: scanned.staged.length,
-        unstaged: scanned.unstaged.length,
-        untracked: scanned.untracked.length,
-      },
-      boundTasks: bound,
-      cleanupAdvice,
-      adviceNote,
-    });
+  const main = all.find(wt => wt.main);
+  const requested = options.workspaceIds && new Set(options.workspaceIds);
+  const selected = requested ? all.filter(wt => requested.has(wt.workspaceId)) : all;
+  const mainHead = main
+    ? await runWorkspaceGit(main.rootPath, main.gitDir, ["rev-parse", "--verify", "HEAD"])
+        .then(out => out.trim(), () => null)
+    : null;
+  const inspected = [];
+  for (const wt of selected) {
+    const state = await box.inWorkspace(projectId, wt.main ? undefined : wt.workspaceId,
+      () => inspectLocalState(box, projectId, wt, mainHead));
+    inspected.push({ wt, state });
   }
 
-  return { projectId, worktrees: items };
+  // Git 查询期间可能有任务开启或租约变动；返回前复核授权和活动状态。
+  const identify = box.worktreeFilter(projectId);
+  const projectTasks = tasks.board(projectId);
+  const now = Date.now();
+  const worktrees: WorktreeLifecycleItem[] = [];
+  for (const { wt, state } of inspected) {
+    if (identify(wt.rootPath) !== wt.workspaceId) continue;
+    const boundTasks = projectTasks
+      .filter(t => (t.workspaceId ?? main?.workspaceId) === wt.workspaceId)
+      .map(t => ({
+        taskId: t.taskId, goal: t.goal, status: t.status, updatedAt: t.updatedAt,
+        leaseActive: t.status === "open" && t.leaseUntil > now,
+      }));
+    const { blockers, head, branch, dirty, aheadOfMain } = state;
+    if (wt.main) blockers.add("main");
+    if (boundTasks.some(t => t.status === "open")) blockers.add("active_task");
+    if (tasks.hasActiveTransaction(wt.rootPath) || options.isWriting?.(wt.rootPath) ||
+        boundTasks.some(t => t.leaseActive)) blockers.add("active_write");
+    if (options.isChecking?.(wt.rootPath)) blockers.add("active_check");
+
+    const lastActivityAt = boundTasks.reduce((max, t) => Math.max(max, t.updatedAt), state.lastActivityAt);
+    const cleanupAdvice = wt.main ? "keep_main"
+      : blockers.has("active_task") ? "active_task"
+      : dirty.hasUncommitted ? "has_uncommitted_changes"
+      : blockers.size ? "manual_review"
+      : "safe_to_clean_manually";
+    worktrees.push({
+      workspaceId: wt.workspaceId, main: wt.main, branch, head, aheadOfMain,
+      lastActivityAt, idleDays: lastActivityAt ? Math.max(0, Math.floor((now - lastActivityAt) / 86400000)) : null,
+      dirty, boundTasks, cleanupAdvice, cleanupBlockers: [...blockers],
+      adviceNote: blockers.size ? [...blockers].map(key => blockerNotes[key]).join("；")
+        : "仅供人工清理前复核，不会自动移除工作树或分支",
+    });
+  }
+  return {
+    projectId,
+    summary: {
+      total: worktrees.length,
+      openTasks: worktrees.reduce((sum, wt) => sum + wt.boundTasks.filter(t => t.status === "open").length, 0),
+      dirty: worktrees.filter(wt => wt.dirty.hasUncommitted).length,
+      manualCandidates: worktrees.filter(wt => wt.cleanupAdvice === "safe_to_clean_manually").length,
+    },
+    worktrees,
+  };
 }

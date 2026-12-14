@@ -7,6 +7,8 @@ import test, { type TestContext } from "node:test";
 import { z } from "zod";
 import type { Register } from "../src/server/mcp-server";
 import { Denied, Sandbox } from "../src/server/sandbox";
+import { Tasks } from "../src/server/tasks";
+import { inspectWorktreeLifecycle } from "../src/server/workspaces";
 import { fsTools } from "../src/server/tools/fs-tools";
 import { gitTools } from "../src/server/tools/git-tools";
 import { configSchema, idSchema } from "../src/shared/types";
@@ -55,6 +57,61 @@ function fixture(t: TestContext) {
     call("git_worktree_create", { branchName, fromRef: "main" });
   return { dir, root, git, config, permissions, box, call, create };
 }
+
+test("生命周期巡检区分人工候选、锁定、未合入提交和无分支工作树", async (t) => {
+  const { box, create, git } = fixture(t);
+  const { workspaceId, path: dir } = await create();
+  const tasks = new Tasks(box);
+  const inspect = async () => (await inspectWorktreeLifecycle(box, "p", tasks, {
+    workspaceIds: [workspaceId],
+  })).worktrees[0];
+  const report = await inspectWorktreeLifecycle(box, "p", tasks);
+  assert.equal(report.summary.total, 2);
+  assert.equal(report.summary.manualCandidates, 1);
+  assert.equal(report.worktrees.find(w => w.main)?.cleanupAdvice, "keep_main");
+  assert.equal((await inspect()).cleanupAdvice, "safe_to_clean_manually");
+  const release = tasks.holdLease("p", dir);
+  assert.deepEqual((await inspect()).cleanupBlockers, ["active_write"]);
+  release();
+  git("worktree", "lock", dir);
+  assert.deepEqual((await inspect()).cleanupBlockers, ["locked"]);
+  git("worktree", "unlock", dir);
+  fs.writeFileSync(path.join(dir, "a"), "changed", "utf8");
+  git("-C", dir, "commit", "-qam", "only on feature");
+  const ahead = await inspect();
+  assert.equal(ahead.dirty.hasUncommitted, false);
+  assert.equal(ahead.aheadOfMain, 1);
+  assert.equal(ahead.cleanupAdvice, "manual_review");
+  assert.deepEqual(ahead.cleanupBlockers, ["unmerged"]);
+  git("-C", dir, "switch", "--detach", "-q", "main");
+  assert.deepEqual((await inspect()).cleanupBlockers, ["detached"]);
+});
+
+test("生命周期巡检不展示受限路径，忽略文件和跳过检查的索引均阻止清理", async (t) => {
+  const { box, create, root, git, permissions } = fixture(t);
+  const { workspaceId, path: dir } = await create();
+  const tasks = new Tasks(box);
+  const inspect = () => inspectWorktreeLifecycle(box, "p", tasks, { workspaceIds: [workspaceId] });
+  git("-C", dir, "update-index", "--assume-unchanged", "a");
+  assert.deepEqual((await inspect()).worktrees[0].cleanupBlockers, ["skipped_index"]);
+  git("-C", dir, "update-index", "--no-assume-unchanged", "a");
+  fs.appendFileSync(path.join(root, ".git/info/exclude"), "\nlocal-only.txt\n", "utf8");
+  fs.writeFileSync(path.join(dir, "local-only.txt"), "ignored", "utf8");
+  const ignored = await inspect();
+  assert.equal(ignored.summary.manualCandidates, 0);
+  assert.deepEqual(ignored.worktrees[0].cleanupBlockers, ["local_files"]);
+  fs.mkdirSync(path.join(dir, "private"));
+  fs.writeFileSync(path.join(dir, "private", "hidden.txt"), "hidden", "utf8");
+  fs.writeFileSync(path.join(dir, "visible file"), "file", "utf8");
+  git("-C", dir, "add", "visible file");
+  const state = await inspect();
+  assert.equal(state.worktrees[0].dirty.staged, 1);
+  assert.equal(state.worktrees[0].dirty.untracked, 0);
+  assert.equal(state.worktrees[0].cleanupAdvice, "has_uncommitted_changes");
+  assert.doesNotMatch(JSON.stringify(state), /local-only|hidden|private/);
+  permissions.allowWorktreeAccess = false;
+  assert.deepEqual((await inspect()).worktrees, []);
+});
 
 test("无需 Agent 创建工作树，ID 稳定且并行文件和 Git 操作相互隔离", async (t) => {
   const { box, create, call, root } = fixture(t);

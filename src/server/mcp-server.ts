@@ -207,9 +207,16 @@ function catalog(
   );
   add(
     "worktree_lifecycle",
-    "只读展示工作树绑定任务、最后活动时间、未提交修改和人工清理建议",
-    { projectId: idSchema },
-    ({ projectId }) => inspectWorktreeLifecycle(box, projectId, tasks),
+    "只读巡检工作树活动、任务、未合入提交和清理阻塞原因；可按工作树筛选，不执行清理",
+    {
+      projectId: idSchema,
+      workspaceIds: z.array(idSchema).min(1).max(20).optional(),
+    },
+    ({ projectId, workspaceIds }) => inspectWorktreeLifecycle(box, projectId, tasks, {
+      workspaceIds,
+      isWriting: root => writers.has(root),
+      isChecking: root => checks.hasActiveCheck(root),
+    }),
   );
   add(
     "gateway_metrics",

@@ -1172,6 +1172,11 @@ export class Checks {
     );
   }
 
+  hasActiveCheck(root: string): boolean {
+    const rootHash = sha256Hex(root);
+    return Array.from(this.active.values()).some(run => run.rootHash === rootHash);
+  }
+
   pendingApply(result: unknown): Promise<CheckReceipt> | undefined {
     if (
       !result ||
