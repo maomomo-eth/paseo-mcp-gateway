@@ -220,11 +220,21 @@ export const taskBoard = defineRpc({
   input: z.object({}),
   output: z.array(z.object({
     projectId: idSchema, taskId: idSchema, workspaceId: idSchema.optional(),
+    linkedPath: z.string().optional(), workspaceCleaned: z.boolean().optional(),
     goal: z.string(), summary: z.string(), status: z.enum(["open", "closed"]),
     changedFiles: z.array(z.string()), updatedAt: z.number(), leaseUntil: z.number(),
     stats: z.object({ calls: z.number(), failed: z.number(), writes: z.number() }),
     agentCalls: z.number(), lastCheck: z.string().optional(),
   })),
+});
+export const closeTask = defineRpc({
+  name: "gateway.tasks.close",
+  input: z.strictObject({
+    projectId: idSchema, taskId: idSchema, workspaceId: idSchema.optional(),
+    status: z.enum(["open", "closed"]), updatedAt: z.int().nonnegative(),
+    cleanup: z.boolean(),
+  }),
+  output: z.object({ cleaned: z.boolean() }),
 });
 export const delegateTask = defineRpc({
   name: "gateway.delegate",

@@ -76,7 +76,7 @@ function catalog(
   snapshotStore: SnapshotStore,
   currentSubjectKey: () => string | undefined,
 ) {
-  const writers = new Set<string>();
+  const writers = tasks.writers;
   const allowed = (name: string) =>
     !box.config().webFirst ||
     (name !== "paseo_spawn_agent" && name !== "paseo_send_prompt");
@@ -165,7 +165,7 @@ function catalog(
           }
           throw err;
         }
-        writers.add(root);
+        writers.set(root, "write");
         let releaseLease: (() => void) | undefined;
         const release = () => {
           writers.delete(root);

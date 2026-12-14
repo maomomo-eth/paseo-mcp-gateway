@@ -4,7 +4,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import path from "node:path";
 import os from "node:os";
-import { management, recent, pairing, relayStatus, cloudflaredStatus, cloudflaredBinary, taskBoard, delegateTask } from "../shared/types";
+import { management, recent, pairing, relayStatus, cloudflaredStatus, cloudflaredBinary, taskBoard, closeTask, delegateTask } from "../shared/types";
 import { Store } from "./config-store";
 import { Gateway } from "./mcp-server";
 import { PaseoAdapter, MockAdapter } from "./paseo-bridge";
@@ -33,7 +33,11 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(taskBoard, async () => {
     await ready;
-    return gateway.tasks.board();
+    return gateway.tasks.panelBoard();
+  });
+  server.handle(closeTask, async (input) => {
+    await ready;
+    return gateway.tasks.closeFromPanel(input, root => gateway.checks.hasActiveCheck(root));
   });
   server.handle(delegateTask, async (input, context) => {
     api = context.paseo;
