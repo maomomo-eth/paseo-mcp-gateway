@@ -58,6 +58,11 @@ test("检查回执区分运行中、失败和已回滚写入", (t) => {
   assert.equal(result.lastCheck, "failed");
   assert.equal(result.stats.writes, 0);
   assert.deepEqual(result.changedFiles, []);
+  const args = { operations: [{ path: "x" }] };
+  const passed = { status: "passed", apply: { rolledBack: false } };
+  tasks.record(taskId, "apply_and_verify", args, true, passed);
+  tasks.record(taskId, "apply_and_verify", args, true, { ...passed, deduplicated: true });
+  assert.equal(tasks.board()[0].stats.writes, 1);
 });
 
 test("持久任务生命周期、统计和项目隔离", (t) => {

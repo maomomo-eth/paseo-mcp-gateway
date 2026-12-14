@@ -175,8 +175,12 @@ test("项目轮流入场，宿主刷新期间撤权后不能追加", async (t) =
 test("宿主准备阶段超时释放名额，迟到的创建回调仍被拒绝", async (t) => {
   const { calls, state, spawn, config } = setup(t);
   config.maxConcurrentAgents = 1;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   let finish!: () => void;
-  state.before = () => new Promise<void>((resolve) => { finish = resolve; });
+  state.before = () => new Promise<void>((resolve) => {
+    finish = resolve;
+    t.mock.timers.tick(26);
+  });
   await assert.rejects(spawn("late", "a", 25), /超时/);
   state.before = async () => {};
   await spawn("next", "b");

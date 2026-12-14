@@ -174,9 +174,11 @@ export class Tasks {
     const checking = ["project_run_check", "apply_and_verify", "check_status", "check_cancel"].includes(tool);
     const receipt = checking && ok ? z.object({
       status: taskSchema.shape.lastCheck,
+      deduplicated: z.boolean().optional(),
       apply: z.object({ rolledBack: z.boolean() }).optional(),
     }).safeParse(result).data : undefined;
-    const paths = ok && !receipt?.apply?.rolledBack ? changedPaths(tool, args) : [];
+    const paths = ok && !receipt?.deduplicated && !receipt?.apply?.rolledBack
+      ? changedPaths(tool, args) : [];
     const lastCheck = receipt?.status ?? (checking && !ok ? "failed" : undefined);
     const { calls, failed, writes } = task.stats;
     this.save({

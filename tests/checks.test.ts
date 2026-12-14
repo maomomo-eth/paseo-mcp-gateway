@@ -338,7 +338,7 @@ test("Checks 工具注册、Schema、Docker 安全参数与权限/镜像硬校�
       "--memory-swap=512m",
       "--cpus=1",
       "--tmpfs=/tmp:rw,noexec,nosuid,size=64m",
-      "--tmpfs=/workspace:rw,nosuid,size=256m,uid=65532,gid=65532",
+      "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=256m,uid=65532,gid=65532",
       "/tmp/isolated-copy:/input:ro",
       "--entrypoint=/bin/sh",
       "--workdir=/workspace",
@@ -756,6 +756,52 @@ test("回执绑定项目与工作树根隔离 + operationId 幂等", async (t) =
     h.call("check_status", { projectId: "projA", checkId: wtRec.checkId }),
     /不属于当前项目工作区/,
   );
+});
+
+test("后台 apply_and_verify 在请求结束后继续运行，失败或显式取消均回滚", async (t) => {
+  let fail!: () => void;
+  const h = createChecksHarness(t, {
+    runImpl: (req) => new Promise<DockerRunOutcome>((resolve) => {
+      fail = () => resolve({
+        exitCode: req.signal.aborted ? null : 1, stdout: "", stderr: "",
+        timedOut: false, cancelled: req.signal.aborted, truncated: false,
+      });
+      req.signal.addEventListener("abort", fail, { once: true });
+    }),
+  });
+  const file = path.join(h.repos.repoA, "src/index.ts");
+  const original = fs.readFileSync(file, "utf8");
+  for (const status of ["failed", "cancelled"]) {
+    const ref = { projectId: "projA", operationId: "av-bg-" + status };
+    const controller = new AbortController();
+    const args = {
+      ...ref, background: true, checks: ["test"],
+      operations: [{
+        action: "edit", path: "src/index.ts", expectedHash: sha256Hex(original),
+        edits: [{ oldText: "value = 1", newText: "value = 42" }],
+      }],
+    };
+    const started = await h.call("apply_and_verify", args, { signal: controller.signal });
+    assert.equal(started.status, "running");
+    const pending = h.checks.pendingApply(started);
+    assert.ok(pending);
+    controller.abort();
+    assert.equal(h.state.runCalls.at(-1)?.signal.aborted, false);
+    assert.equal((await h.call("check_status", ref)).status, "running");
+    assert.match(fs.readFileSync(file, "utf8"), /value = 42/);
+    if (status === "cancelled") await h.call("check_cancel", ref);
+    else fail();
+    assert.equal((await pending).status, status);
+    const final = await h.call("check_status", ref);
+    assert.equal(final.checkId, started.checkId);
+    assert.equal(final.status, status);
+    assert.equal(final.apply?.rolledBack, true);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    const replay = await h.call("apply_and_verify", { ...args, background: false });
+    assert.equal(replay.deduplicated, true);
+    assert.equal(replay.checkId, started.checkId);
+  }
+  assert.equal(h.state.runCalls.length, 2);
 });
 
 test("apply_and_verify 复用批量编辑/补丁、失败自动回滚与幂等防重复修改", async (t) => {

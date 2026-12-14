@@ -137,10 +137,16 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
         if (writers.has(root)) throw new Denied("工作区正在写入，请稍后重试");
         tasks.claim(projectId, root, taskId);
         writers.add(root);
+        const release = () => writers.delete(root);
+        let pending: Promise<unknown> | undefined;
         try {
-          return await run();
+          const result = await run();
+          if (name === "apply_and_verify") pending = checks.pendingApply(result);
+          return result;
         } finally {
-          writers.delete(root);
+          // 后台验证仍可能回滚，直到事务结束才允许下一次写入。
+          if (pending) void pending.then(release, release);
+          else release();
         }
       });
     });
@@ -210,12 +216,18 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
         } finally {
           tracked.cleanup();
           if (typeof args.taskId === "string" && action && !params.name.startsWith("task_")) {
-            try {
-              tasks.record(args.taskId, params.name, args, !error, result);
-            } catch {
-              // 统计落盘失败不能让已完成的写入被客户端重试。
-              error ??= "任务统计保存失败";
-            }
+            const taskId = args.taskId;
+            const record = (ok: boolean, value?: unknown) => {
+              try {
+                tasks.record(taskId, params.name, args, ok, value);
+              } catch {
+                // 统计落盘失败不能让已完成的写入被客户端重试。
+                error ??= "任务统计保存失败";
+              }
+            };
+            const pending = params.name === "apply_and_verify" && checks.pendingApply(result);
+            if (pending) void pending.then(value => record(true, value), () => record(false));
+            else record(!error, result);
           }
           const summary = Object.keys(args)
             .filter((k) => /^[a-zA-Z]{1,24}$/.test(k))

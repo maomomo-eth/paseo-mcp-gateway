@@ -86,6 +86,7 @@ export const applyAndVerifyShape = {
     .min(1)
     .max(CHECK_KINDS.length),
   rollbackOnFailure: z.boolean().default(true),
+  background: z.boolean().default(false).describe("多步或耗时检查建议开启，返回后用 check_status 查询终态及回滚结果"),
   timeoutMs: z
     .int()
     .min(CHECK_LIMITS.minTimeoutMs)
@@ -264,7 +265,8 @@ export function buildDockerRunArgs(
     `--memory-swap=${req.memoryMiB}m`,
     "--cpus=1",
     "--tmpfs=/tmp:rw,noexec,nosuid,size=64m",
-    "--tmpfs=/workspace:rw,nosuid,size=256m,uid=65532,gid=65532",
+    // 集成测试需要执行副本中生成的模拟程序；宿主输入仍只读，/tmp 仍禁止执行。
+    "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=256m,uid=65532,gid=65532",
     "--workdir=/workspace",
     "--name",
     req.containerName,
@@ -923,7 +925,7 @@ export class Checks {
     );
     add(
       "apply_and_verify",
-      "原子应用批量编辑或统一补丁并在隔离本地 Docker 镜像中校验，失败可自动回滚",
+      "批量编辑或应用补丁并在隔离 Docker 中校验，失败可自动回滚；长检查建议用 background=true 和 operationId，随后用 check_status 查询",
       applyAndVerifyShape,
       (args, signal) => this.applyAndVerifyTool(args, signal),
     );
@@ -939,6 +941,14 @@ export class Checks {
       checkCancelShape,
       (args) => this.cancelTool(args),
     );
+  }
+
+  pendingApply(result: unknown): Promise<CheckReceipt> | undefined {
+    if (!result || typeof result !== "object" || !("checkId" in result) ||
+        typeof result.checkId !== "string") return;
+    const run = this.active.get(result.checkId);
+    if (run?.receipt.kind === "apply_and_verify")
+      return run.promise.then(() => run.receipt);
   }
 
   stop(): void {
@@ -1385,13 +1395,19 @@ export class Checks {
         rolledBack: false,
       },
     };
-    this.store.save(receipt);
+    try {
+      this.store.save(receipt);
+    } catch (err) {
+      tryRollback(receipt);
+      copy.cleanup();
+      throw err;
+    }
 
     const controller = new AbortController();
-    const onRequestAbort = () => {
-      if (!controller.signal.aborted) controller.abort();
-    };
-    signal.addEventListener("abort", onRequestAbort, { once: true });
+    const onRequestAbort = () => controller.abort();
+    if (!input.background) {
+      signal.addEventListener("abort", onRequestAbort, { once: true });
+    }
 
     const activeRun: ActiveRun = {
       checkId,
@@ -1414,10 +1430,12 @@ export class Checks {
           input.checks,
           input.timeoutMs,
         );
-        if (receipt.status !== "passed") {
-          tryRollback(receipt);
-        }
+      } catch {
+        receipt.status = "failed";
+        receipt.error = "隔离验证执行失败";
+        receipt.finishedAt = new Date(this.now()).toISOString();
       } finally {
+        if (receipt.status !== "passed") tryRollback(receipt);
         signal.removeEventListener("abort", onRequestAbort);
         copy.cleanup();
         this.active.delete(checkId);
@@ -1428,6 +1446,11 @@ export class Checks {
     activeRun.promise = runPromise;
     this.active.set(checkId, activeRun);
 
+    if (input.background) {
+      // 后台请求已返回，持久化失败不能产生无人处理的 Promise 拒绝。
+      void runPromise.catch(() => {});
+      return receipt;
+    }
     await runPromise;
     return this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
   }

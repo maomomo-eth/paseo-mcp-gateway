@@ -464,11 +464,14 @@ test("Gateway.startCloudflaredInstall 自动安装并拉起隧道", async (t) =>
 
   const dataDir = path.join(root, "data");
   const binBytes = makeStubScript(`
-console.log("Registered tunnel connection");
+const metrics = process.argv[process.argv.indexOf("--metrics") + 1];
+const port = Number(metrics.split(":")[1]);
+import("node:http").then(({ createServer }) => createServer((req, res) => {
+  res.writeHead(req.url === "/ready" ? 200 : 404).end();
+}).listen(port, "127.0.0.1"));
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => process.exit(0));
 }
-setInterval(() => {}, 1000);
 `);
   const binHash = createHash("sha256").update(binBytes).digest("hex");
 
