@@ -283,7 +283,7 @@ function sha256FileIfSmall(absPath: string): string | undefined {
   }
 }
 
-async function listAuthorizedWorktrees(
+export async function listAuthorizedWorktrees(
   box: Sandbox,
   projectId: string,
 ): Promise<Array<{ workspaceId: string; rootPath: string; gitDir: string; main: boolean }>> {

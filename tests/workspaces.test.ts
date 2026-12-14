@@ -7,11 +7,12 @@ import test, { type TestContext } from "node:test";
 import { z } from "zod";
 import type { Register } from "../src/server/mcp-server";
 import { Denied, Sandbox } from "../src/server/sandbox";
+import { Store } from "../src/server/config-store";
 import { Tasks } from "../src/server/tasks";
 import { inspectWorktreeLifecycle } from "../src/server/workspaces";
 import { fsTools } from "../src/server/tools/fs-tools";
 import { gitTools } from "../src/server/tools/git-tools";
-import { configSchema, idSchema } from "../src/shared/types";
+import { configSchema, idSchema, storageManagement } from "../src/shared/types";
 
 function fixture(t: TestContext) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gateway-wt-")));
@@ -32,6 +33,7 @@ function fixture(t: TestContext) {
   git("commit", "-qm", "initial");
   const config = configSchema.parse({
     server: {},
+    worktreeRoot: path.join(dir, "managed"),
     globalRules: { denyGlobs: ["private/**"] },
     projects: [{
       id: "p",
@@ -48,15 +50,134 @@ function fixture(t: TestContext) {
     const schema = z.strictObject(shape);
     tools.set(name, (args) => fn(schema.parse(args), new AbortController().signal));
   };
-  gitTools(register, box);
+  const tasks = new Tasks(box);
+  const checking = new Set<string>();
+  gitTools(register, box, tasks, root => checking.has(root));
+  tasks.register(register);
   fsTools(register, box);
   async function call(name: string, args = {}, id?: string): Promise<any> {
     return box.inWorkspace("p", id, () => tools.get(name)!({ projectId: "p", ...args }));
   }
   const create = (branchName = "feature/a") =>
     call("git_worktree_create", { branchName, fromRef: "main" });
-  return { dir, root, git, config, permissions, box, call, create };
+  return { dir, root, git, config, permissions, box, call, create, tasks, checking };
 }
+
+test("旧配置默认在用户独立根按项目分区，同名分支不串用，变更根不迁移旧树", async t => {
+  const { dir, config, box, git, call, create } = fixture(t);
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home);
+  t.mock.method(os, "homedir", () => home);
+  fs.mkdirSync(box.dataDir);
+  const { worktreeRoot: _, ...legacy } = config;
+  fs.writeFileSync(path.join(box.dataDir, "config.json"), JSON.stringify(legacy), "utf8");
+  config.worktreeRoot = new Store(box.dataDir).config.worktreeRoot;
+  assert.equal(config.worktreeRoot, "");
+  const other = path.join(dir, "other");
+  fs.mkdirSync(other);
+  git("-C", other, "init", "-q", "-b", "main");
+  git("-C", other, "-c", "user.name=Example", "-c", "user.email=test@example.com",
+    "commit", "--allow-empty", "-qm", "other");
+  config.projects.push({ ...config.projects[0], id: "other", rootPath: other });
+  const one = await create();
+  const args = { projectId: "other", branchName: one.branch, reuseExisting: true };
+  const two = await call("git_worktree_create", args);
+  assert.equal(two.reused, false);
+  assert.notEqual(path.dirname(one.path), path.dirname(two.path));
+  for (const wt of [one, two]) {
+    assert.equal(path.dirname(path.dirname(wt.path)), path.join(home, ".paseo-mcp-worktrees"));
+    if (process.getuid) assert.equal(fs.statSync(path.dirname(wt.path)).mode & 0o777, 0o700);
+  }
+  assert.throws(() => box.inWorkspace("p", two.workspaceId, () => true), Denied);
+  assert.equal((await call("git_worktree_create", args)).workspaceId, two.workspaceId);
+  config.worktreeRoot = path.join(dir, "new");
+  assert.equal((await call("git_status", {}, one.workspaceId)).branch, one.branch);
+  const next = await create("next");
+  assert.equal(path.dirname(path.dirname(next.path)), config.worktreeRoot);
+});
+
+test("托管根拒绝项目、私有数据、穿越、链接、宽松权限及分区替换", async t => {
+  const { dir, box, root, create, config } = fixture(t);
+  const store = new Store(box.dataDir);
+  const link = path.join(dir, "link");
+  fs.symlinkSync(box.dataDir, link);
+  for (const worktreeRoot of [root, dir, box.dataDir, path.join(box.dataDir, "child"),
+    path.join(root, "child"), link, path.join(link, "child"), "relative", dir + "/a/../b"]) {
+    assert.throws(() => store.validate({ ...config, worktreeRoot }), Denied);
+  }
+  fs.mkdirSync(config.worktreeRoot, { mode: 0o700 });
+  if (process.getuid) {
+    fs.chmodSync(config.worktreeRoot, 0o755);
+    await assert.rejects(create(), Denied);
+    fs.chmodSync(config.worktreeRoot, 0o700);
+  }
+  const wt = await create();
+  const parent = path.dirname(wt.path);
+  fs.renameSync(parent, parent + ".old");
+  fs.symlinkSync(box.dataDir, parent);
+  await assert.rejects(create("unsafe"), Denied);
+  assert.throws(() => box.inWorkspace("p", wt.workspaceId, () => true), Denied);
+  assert.deepEqual(fs.readdirSync(box.dataDir), ["config.json"]);
+});
+
+test("显式复用拒绝主树、忙碌、脏改动和锁，保留旧树 ID", async t => {
+  const { call, create, permissions, git, tasks, checking, dir } = fixture(t);
+  const wt = await create();
+  const reuse = (branchName = wt.branch) => call("git_worktree_create", { branchName, reuseExisting: true });
+  await assert.rejects(create(), Denied);
+  await assert.rejects(reuse("main"), Denied);
+  assert.deepEqual(await reuse(), { ...wt, reused: true });
+  permissions.allowWorktreeAccess = false;
+  await assert.rejects(reuse(), Denied);
+  permissions.allowWorktreeAccess = true;
+  permissions.gitRead = false;
+  await assert.rejects(reuse(), Denied);
+  permissions.gitRead = true;
+  checking.add(wt.path);
+  await assert.rejects(reuse(), Denied);
+  checking.clear();
+  tasks.writers.set(wt.path, "write");
+  await assert.rejects(reuse(), Denied);
+  tasks.writers.clear();
+  git("worktree", "lock", wt.path);
+  await assert.rejects(reuse(), Denied);
+  git("worktree", "unlock", wt.path);
+  fs.writeFileSync(path.join(wt.path, "a"), "changed", "utf8");
+  await assert.rejects(reuse(), Denied);
+  git("-C", wt.path, "commit", "-qam", "feature");
+  assert.equal((await reuse()).workspaceId, wt.workspaceId);
+  await call("task_create", { goal: "busy", workspaceId: wt.workspaceId });
+  await assert.rejects(reuse(), Denied);
+  const legacy = path.join(dir, "custom location");
+  git("worktree", "add", "-q", "-b", "legacy", legacy);
+  const old = (await call("git_worktree_list")).worktrees.find((w: typeof wt) => w.path === legacy);
+  assert.equal((await reuse("legacy")).workspaceId, old.workspaceId);
+});
+
+test("托管树仍须明确确认同树任务和丢弃改动，删除后保留记录及分支", async t => {
+  const { tasks, git, permissions, call, create, root } = fixture(t);
+  permissions.fsDelete = true;
+  const wt = await create();
+  const first = await call("task_create", { goal: "one", workspaceId: wt.workspaceId });
+  const second = await call("task_create", { goal: "two", workspaceId: wt.workspaceId });
+  fs.writeFileSync(path.join(wt.path, "local"), "uncommitted", "utf8");
+  const request = { ...first, cleanup: true, deletion: { discardChanges: true, otherOpenTasks: [] } };
+  await assert.rejects(tasks.closeFromPanel(request), /关联任务/);
+  assert.ok(fs.existsSync(wt.path));
+  request.deletion.otherOpenTasks = [{ taskId: second.taskId, updatedAt: second.updatedAt }];
+  assert.deepEqual(await tasks.closeFromPanel(request), { cleaned: true });
+  assert.ok(!fs.existsSync(wt.path) && fs.existsSync(root));
+  assert.equal(git("rev-parse", wt.branch), git("rev-parse", "HEAD"));
+  assert.equal(tasks.board().filter(t => t.workspaceCleaned && t.status === "closed").length, 2);
+});
+
+test("面板存储 RPC 不接受删除路径或未确认的操作", () => {
+  for (const input of [
+    { action: "cleanup" }, { action: "cleanup", confirmed: true, path: "/tmp" },
+    { action: "retention", days: 7 }, { action: "retention", days: -1, confirmed: true },
+    { action: "retention", days: 3651, confirmed: true },
+  ]) assert.equal(storageManagement.input.safeParse(input).success, false);
+});
 
 test("生命周期巡检区分人工候选、锁定、未合入提交和无分支工作树", async (t) => {
   const { box, create, git } = fixture(t);

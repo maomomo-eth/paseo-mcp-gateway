@@ -19,7 +19,7 @@ import {
   updateCloudflaredSecrets,
   validateCloudflared,
 } from "./cloudflared-profile";
-import { Denied, inside, matches } from "./sandbox";
+import { Denied, inside, matches, validateManagedRoot } from "./sandbox";
 import type { Socks5ProxyConfig } from "./socks5-bridge";
 
 // 与公开配置分开校验。只保存已配对的客户端，不保留注册请求、配对码或授权码。
@@ -162,6 +162,7 @@ export class Store {
       roots.push(root);
       p.rootPath = root;
     }
+    if (resolve && cfg.worktreeRoot) validateManagedRoot(cfg, this.dir);
     return cfg;
   }
   relayPayload() {

@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
+import os from "node:os";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import picomatch from "picomatch";
 import {
@@ -10,6 +12,7 @@ import {
   type Rules,
 } from "../shared/types";
 import { linkedWorkspace, linkedWorkspaces, workspaceId } from "./workspaces";
+import { allocateCopy } from "./recovery";
 
 export class Denied extends Error {}
 export function inside(root: string, target: string) {
@@ -34,6 +37,45 @@ export function existing(file: string) {
 function requireWorktreeAccess(p: Project) {
   if (p.permissions.allowWorktreeAccess !== true)
     throw new Denied("未授权：allowWorktreeAccess");
+}
+
+export function managedRoot(cfg: Config) {
+  return cfg.worktreeRoot || path.join(os.homedir(), ".paseo-mcp-worktrees");
+}
+
+function partition(p: Project) {
+  return "project-" + workspaceId(p.id, p.rootPath, p.rootPath).slice(3, 25);
+}
+
+// 逐级检查（含悬空链接）；既有目录不自动改权限，也不接管其他仓库。
+function checkDirectory(dir: string, privateDir: boolean, create: boolean) {
+  if (!existing(dir) && create) fs.mkdirSync(dir, { mode: 0o700 });
+  const stat = existing(dir);
+  if (!stat) return;
+  if (!stat.isDirectory() || fs.realpathSync.native(dir) !== dir)
+    throw new Denied("工作树托管路径含链接或非目录");
+  const git = existing(path.join(dir, ".git"));
+  if ((git && (privateDir || !git.isDirectory() || existing(path.join(dir, ".git", "HEAD")))) ||
+      (process.getuid && (privateDir
+        ? stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700
+        : (stat.mode & 0o022) !== 0 && !(stat.mode & 0o1000))))
+    throw new Denied("工作树托管目录不安全，请使用独立、无链接的私有目录（0700）");
+}
+
+export function validateManagedRoot(cfg: Config, dataDir: string, create = false) {
+  const root = managedRoot(cfg);
+  const base = path.parse(root).root;
+  if (!base || !path.isAbsolute(root) || root !== path.resolve(root) ||
+      /[\0\r\n]/.test(root) || root === base || root === os.homedir() ||
+      [dataDir, ...cfg.projects.map(p => p.rootPath)].some(dir =>
+        inside(root, dir) || inside(dir, root)))
+    throw new Denied("工作树托管根须为独立绝对路径，不能与项目或私有数据目录重叠");
+  let dir = base;
+  for (const name of path.relative(base, root).split(path.sep)) {
+    dir = path.join(dir, name);
+    checkDirectory(dir, dir === root, create);
+  }
+  return root;
 }
 
 export function effectiveProject(p: Project, global: Rules): Project {
@@ -97,7 +139,7 @@ export class Sandbox {
     if (
       !linked ||
       !matchesId(linked.rootPath) ||
-      !this.externalRoot(linked.rootPath)
+      !this.externalRoot(p, linked.rootPath)
     )
       throw new Denied("工作树不存在或未授权");
     scope.gitDir = linked.gitDir;
@@ -127,18 +169,18 @@ export class Sandbox {
     return { cwd, gitDir };
   }
 
-  worktreeDestination(id: string, dir: string) {
+  worktreeDestination(id: string) {
     const p = this.project(id, "gitWrite");
     requireWorktreeAccess(p);
-    if (
-      this.scope.getStore()?.gitDir ||
-      path.dirname(dir) !== path.dirname(p.rootPath) ||
-      !this.externalRoot(dir) ||
-      existing(dir)
-    )
-      throw new Denied("工作树目标未授权");
+    if (this.scope.getStore()?.gitDir) throw new Denied("仅主仓库可分配工作树");
+    this.gitRepository(id, "gitWrite");
     const registry = existing(path.join(p.rootPath, ".git", "worktrees"));
     if (registry && !registry.isDirectory()) throw new Denied("工作树登记无效");
+    const parent = path.join(validateManagedRoot(this.config(), this.dataDir, true), partition(p));
+    checkDirectory(parent, true, true);
+    const dir = path.join(parent, "paseo-wt-" + randomUUID());
+    if (existing(dir)) throw new Denied("工作树目标已存在");
+    return dir;
   }
 
   validatePath(projectId: string, input: string, permission: Permission) {
@@ -146,8 +188,14 @@ export class Sandbox {
     return this.validateUnder(p, p.rootPath, input);
   }
 
-  private externalRoot(dir: string) {
+  private externalRoot(p: Project, dir: string) {
     const overlaps = (r: string) => inside(r, dir) || inside(dir, r);
+    const root = managedRoot(this.config());
+    if (overlaps(root)) {
+      if (path.dirname(dir) !== path.join(root, partition(p))) return false;
+      validateManagedRoot(this.config(), this.dataDir);
+      checkDirectory(path.dirname(dir), true, false);
+    }
     return (
       !overlaps(this.dataDir) &&
       !this.config().projects.some((p) => overlaps(p.rootPath))
@@ -156,10 +204,11 @@ export class Sandbox {
 
   worktreeFilter(projectId: string) {
     this.project(projectId, "gitRead");
-    const root = this.configuredProject(projectId).rootPath;
+    const project = this.configuredProject(projectId);
+    const root = project.rootPath;
     const linked = new Set(linkedWorkspaces(root).map((w) => w.rootPath));
     return (dir: string) =>
-      dir === root || (linked.has(dir) && this.externalRoot(dir))
+      dir === root || (linked.has(dir) && this.externalRoot(project, dir))
         ? workspaceId(projectId, root, dir)
         : undefined;
   }
@@ -183,7 +232,7 @@ export class Sandbox {
             const root = this.validatePath(id, ".", "allowAgentOrchestration");
             return linkedWorkspaces(root)
               .map((w) => w.rootPath)
-              .filter((dir) => this.externalRoot(dir))
+              .filter((dir) => this.externalRoot(this.configuredProject(id), dir))
               .map((rootPath) => ({ id, rootPath }));
           } catch {
             return [];
@@ -251,19 +300,21 @@ export class Sandbox {
   trash(projectId: string, input: string) {
     const file = this.validatePath(projectId, input, "fsDelete");
     if (!existing(file)?.isFile()) throw new Denied("仅允许删除普通文件");
-    const dir = path.join(
-      this.dataDir,
-      ".trash",
-      String(Date.now()),
-      projectId,
-    );
+    const copy = allocateCopy(this.dataDir, "trash");
     const relative = path.relative(
       this.project(projectId, "fsDelete").rootPath,
       file,
     );
-    const backup = path.join(dir, relative);
-    fs.mkdirSync(path.dirname(backup), { recursive: true, mode: 0o700 });
+    const backup = path.join(copy.root, projectId, relative);
+    let dir = copy.root;
+    for (const segment of path.relative(copy.root, path.dirname(backup)).split(path.sep)) {
+      dir = path.join(dir, segment);
+      fs.mkdirSync(dir, { mode: 0o700 });
+      copy.expected.add(dir);
+    }
     fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+    copy.expected.add(backup);
+    copy.seal();
     fs.unlinkSync(file);
     return { deleted: true, backup: path.relative(this.dataDir, backup) };
   }

@@ -8,6 +8,7 @@ import type { SnapshotStoreLike } from "../shared/web2-types";
 export type { SnapshotStoreLike } from "../shared/web2-types";
 import { idSchema, type Project } from "../shared/types";
 import { Denied, Sandbox, existing } from "./sandbox";
+import { allocateCopy } from "./recovery";
 import type { Register } from "./mcp-server";
 import {
   normalizeSha256,
@@ -430,6 +431,16 @@ function cleanDockerEnv(): NodeJS.ProcessEnv {
     LC_ALL: "C.UTF-8",
     DOCKER_HOST: process.env.DOCKER_HOST,
   };
+}
+
+export async function checkContainersIdle() {
+  try {
+    const { stdout } = await execFileAsync("docker", ["ps", "-aq", "--filter", "name=paseo-chk-"],
+      { timeout: 3000, maxBuffer: 65536, encoding: "utf8", env: cleanDockerEnv() });
+    return !stdout.trim();
+  } catch {
+    return false;
+  }
 }
 
 class DefaultDockerRunner implements DockerRunner {
@@ -909,26 +920,14 @@ function prepareIsolatedCopy(
   checks: CheckKind[],
 ): IsolatedCopy {
   const root = box.validatePath(projectId, ".", "fsRead");
-  const runsBase = path.join(box.dataDir, ".checks", "runs");
-  fs.mkdirSync(runsBase, { recursive: true, mode: 0o700 });
-  const copyDir = fs.mkdtempSync(path.join(runsBase, "run-"));
-  fs.chmodSync(copyDir, 0o755);
-
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    try {
-      fs.rmSync(copyDir, { recursive: true, force: true });
-    } catch {
-      // 忽略清理异常
-    }
-  };
+  const copy = allocateCopy(box.dataDir, "run");
+  const { root: copyDir, cleanup } = copy;
 
   let copiedFiles = 0;
   let copiedBytes = 0;
 
   try {
+    fs.chmodSync(copyDir, 0o755);
     const walk = (srcDir: string, dstDir: string) => {
       const handle = fs.opendirSync(srcDir);
       try {
@@ -949,6 +948,7 @@ function prepareIsolatedCopy(
           const dstPath = path.join(dstDir, entry.name);
           if (entry.isDirectory()) {
             fs.mkdirSync(dstPath, { mode: 0o755 });
+            copy.expected.add(dstPath);
             walk(safeSrc, dstPath);
           } else {
             copiedFiles++;
@@ -981,6 +981,7 @@ function prepareIsolatedCopy(
               0o644,
             );
             try {
+              copy.expected.add(dstPath);
               fs.writeFileSync(fd, rawInfo.data);
               fs.fchmodSync(fd, 0o644);
             } finally {
@@ -1015,6 +1016,7 @@ function prepareIsolatedCopy(
       }
     }
 
+    copy.seal();
     return { copyDir, copiedFiles, copiedBytes, cleanup };
   } catch (err) {
     cleanup();

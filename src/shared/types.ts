@@ -117,10 +117,34 @@ export const configSchema = z.strictObject({
   cloudflared: cloudflaredSchema.prefault({}),
   globalRules: rulesSchema.prefault({}),
   projects: z.array(projectSchema).max(100).default([]),
+  worktreeRoot: z.string().trim().max(4096).default(""),
   maxConcurrentAgents: z.number().int().min(1).max(20).default(3),
   webFirst: z.boolean().default(true),
 });
 export type Config = z.infer<typeof configSchema>;
+const recoverySchema = z.strictObject({
+  eligible: z.int(), bytes: z.number(), removed: z.int(), freed: z.number(),
+  skipped: z.int(), errors: z.int(),
+});
+export const storageManagement = defineRpc({
+  name: "gateway.storage",
+  input: z.discriminatedUnion("action", [
+    z.strictObject({ action: z.literal("inspect") }),
+    z.strictObject({ action: z.literal("cleanup"), confirmed: z.literal(true) }),
+    z.strictObject({ action: z.literal("retention"), days: z.int().min(0).max(3650), confirmed: z.literal(true) }),
+  ]),
+  output: z.strictObject({
+    days: z.int().min(0).max(3650),
+    runs: recoverySchema,
+    trash: recoverySchema,
+    worktrees: z.array(z.strictObject({
+      projectId: idSchema, workspaceId: idSchema, branch: z.string().nullable(),
+      main: z.boolean(), bytes: z.number(), partial: z.boolean(),
+      openTasks: z.int(), closedTasks: z.int(),
+    })),
+    worktreeRoot: z.string(),
+  }),
+});
 export type Project = z.infer<typeof projectSchema>;
 export const auditSchema = z.object({
   timestamp: z.string(),

@@ -47,8 +47,9 @@ import { contextTools } from "./tools/context-tools";
 import { SnapshotStore } from "./snapshot-store";
 import { batchTools } from "./tools/batch-tools";
 import { AGENT_CALL_TOOLS, Tasks } from "./tasks";
-import { Checks, type ChecksOptions } from "./checks";
+import { Checks, checkContainersIdle, type ChecksOptions } from "./checks";
 import { GatewayMetrics } from "./metrics";
+import { recover } from "./recovery";
 import {
   analyzeWorktreeConflicts,
   inspectWorktreeLifecycle,
@@ -194,7 +195,7 @@ function catalog(
   batchTools(add, box, { snapshots: snapshotStore, getSubjectKey: currentSubjectKey });
   tasks.register(add);
   checks.register(add);
-  gitTools(add, box);
+  gitTools(add, box, tasks, root => checks.hasActiveCheck(root));
   add(
     "worktree_conflict_predict",
     "只读预测多工作树及跨任务间的潜在与已确认冲突（不执行实际合并）",
@@ -418,6 +419,7 @@ export type GatewayOptions = {
 };
 export class Gateway {
   readonly tasks: Tasks;
+  readonly box: Sandbox;
   readonly checks: Checks;
   readonly bridge: Bridge;
   readonly audit: Audit;
@@ -491,6 +493,7 @@ export class Gateway {
     options: GatewayOptions = {},
   ) {
     const box = new Sandbox(() => store.config, store.dir);
+    this.box = box;
     this.audit = new Audit(store.dir);
     this.metrics = new GatewayMetrics();
     const getSubjectKey = () => this.currentSessionKey();
@@ -684,6 +687,8 @@ export class Gateway {
   }
   start() {
     return this.enqueue(async () => {
+      if (this.stopped) return;
+      await recover(this.store.dir, true, checkContainersIdle);
       if (this.stopped) return;
       const { server } = this.store.config;
       if (

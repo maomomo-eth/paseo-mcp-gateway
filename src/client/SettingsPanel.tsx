@@ -40,6 +40,7 @@ import {
   type Rules,
 } from "../shared/types";
 import { GeminiActions } from "./GeminiActions";
+import { StoragePanel } from "./StoragePanel";
 import { TaskBoard } from "./TaskBoard";
 import { serializeBackup } from "./backup";
 import {
@@ -334,6 +335,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     tasks: true,
     globalRules: false,
     projects: true,
+    storage: false,
     gateway: false,
     gost: false,
     cloudflared: false,
@@ -852,6 +854,20 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
               </View>
             );
           })}
+        </Section>
+        <Section
+          {...section("storage")}
+          title="存储管理"
+          summary="工作树用量、隔离验证与回收站"
+        >
+          <SettingsInput
+            label="工作树根目录"
+            hint="留空使用默认目录。新路径须为项目和插件数据目录之外的独立绝对路径，无符号链接，权限 0700。保存后不迁移已有工作树。"
+            initialValue={cfg.worktreeRoot}
+            placeholder="默认目录"
+            onChangeText={(worktreeRoot) => edit({ worktreeRoot })}
+          />
+          <StoragePanel theme={theme} projects={saved.projects} />
         </Section>
         <Section {...section("gateway")} title="Gemini 与网关">
           {running && !draft && (

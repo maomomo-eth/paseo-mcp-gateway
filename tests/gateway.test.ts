@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { once } from "node:events";
@@ -17,7 +18,7 @@ import { createServer, request } from "node:http";
 import { oauthClient, host, origin, resource } from "./oauth";
 
 test("真实 HTTP、MCP 和 Git 集成", async (t) => {
-  const dir = fs.mkdtempSync(path.resolve(".integration-"));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gateway-integration-")));
   const root = path.join(dir, "repo");
   fs.mkdirSync(root);
   const git = (...args: string[]) =>
@@ -214,7 +215,7 @@ test("真实 HTTP、MCP 和 Git 集成", async (t) => {
         permissions: { fsRead: true, fsWrite: true, gitRead: true, gitWrite: true,
           allowWorktreeAccess: true } };
     });
-    await gateway.update({ ...original, projects, webFirst: true });
+    await gateway.update({ ...original, projects, webFirst: true, worktreeRoot: path.join(dir, "managed") });
     try {
       const scopes = await Promise.all(projects.map(async ({ id: projectId }) => {
         const wt = await call("git_worktree_create", { projectId, branchName: "isolated" });

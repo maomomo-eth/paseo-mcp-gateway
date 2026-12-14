@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import path from "node:path";
 import { z } from "zod";
 import { idSchema, type Permission } from "../../shared/types";
 import { Sandbox, Denied, existing } from "../sandbox";
-import { workspaceId } from "../workspaces";
+import { inspectWorktreeLifecycle, workspaceId } from "../workspaces";
+import { Tasks } from "../tasks";
 import type { Register } from "../mcp-server";
 
 const exec = promisify(execFile);
@@ -18,7 +18,7 @@ const ref = z
 const file = z.string().min(1).max(4096);
 const names = (s: string) => s.split("\0").filter(Boolean);
 
-export function gitTools(add: Register, box: Sandbox) {
+export function gitTools(add: Register, box: Sandbox, tasks = new Tasks(box), isChecking?: (root: string) => boolean) {
   function repository(id: string, perm: Permission) {
     const { cwd, gitDir } = box.gitRepository(id, perm);
     function check() {
@@ -85,11 +85,7 @@ export function gitTools(add: Register, box: Sandbox) {
     return { cwd, git, relative, visible };
   }
 
-  add(
-    "git_worktree_list",
-    "列出 Git 工作树及分支状态",
-    base,
-    async ({ projectId }) => {
+  async function list(projectId: string) {
       const { git } = repository(projectId, "gitRead");
       const output = await git("worktree", "list", "--porcelain", "-z");
       // -z 保留路径中的空格和换行；锁定与清理原因可能包含私人信息。
@@ -119,24 +115,49 @@ export function gitTools(add: Register, box: Sandbox) {
             prunable: fields.has("prunable"),
           }];
         });
-      return { worktrees };
-    },
+      return worktrees;
+  }
+
+  add(
+    "git_worktree_list",
+    "列出 Git 工作树及分支状态",
+    base,
+    async ({ projectId }) => ({ worktrees: await list(projectId) }),
   );
 
   add(
     "git_worktree_create",
-    "从主仓库创建新分支及独立工作树，目录由网关分配",
-    { ...base, branchName: ref, fromRef: ref.optional() },
-    async ({ projectId, branchName, fromRef }) => {
+    "从主仓库创建独立工作树。显式传 reuseExisting=true 可优先复用同项目同分支唯一、干净且空闲的工作树（不可同时指定 fromRef）",
+    { ...base, branchName: ref, fromRef: ref.optional(), reuseExisting: z.boolean().optional() },
+    async ({ projectId, branchName, fromRef, reuseExisting }) => {
       const { cwd, git } = repository(projectId, "gitWrite");
-      const dir = path.join(path.dirname(cwd), "paseo-wt-" + randomUUID());
-      box.worktreeDestination(projectId, dir);
       await git("check-ref-format", "--branch", branchName);
-      box.worktreeDestination(projectId, dir);
+      if (reuseExisting) {
+        if (fromRef) throw new Denied("复用时不能指定 fromRef");
+        if (box.inWorkspace(projectId, undefined, () => box.workspaceRoot(projectId)) !== cwd ||
+            !box.project(projectId, "gitRead").permissions.allowWorktreeAccess)
+          throw new Denied("仅已授权主仓库可复用工作树");
+        const matches = (await list(projectId)).filter(w => w.branch === branchName);
+        if (matches.length) {
+          const target = matches[0];
+          if (matches.length !== 1 || target.main || target.locked || target.prunable)
+            throw new Denied("分支不对应唯一可用的独立工作树");
+          const report = await inspectWorktreeLifecycle(box, projectId, tasks, {
+            workspaceIds: [target.workspaceId], isChecking, isWriting: root => tasks.writers.has(root),
+          });
+          const state = report.worktrees[0];
+          if (!state || state.branch !== branchName || state.head !== target.head ||
+              state.cleanupBlockers.some(b => b !== "unmerged"))
+            throw new Denied("工作树有任务、检查、未提交改动或状态异常，不能复用");
+          box.inWorkspace(projectId, target.workspaceId, () => box.gitRepository(projectId, "gitWrite"));
+          return { workspaceId: target.workspaceId, path: target.path, branch: branchName, reused: true };
+        }
+      }
+      const dir = box.worktreeDestination(projectId);
       await git("worktree", "add", "-b", branchName, "--", dir, fromRef ?? "HEAD");
       const id = workspaceId(projectId, cwd, dir);
       box.inWorkspace(projectId, id, () => box.gitRepository(projectId, "gitWrite"));
-      return { workspaceId: id, path: dir, branch: branchName };
+      return { workspaceId: id, path: dir, branch: branchName, reused: false };
     },
   );
 

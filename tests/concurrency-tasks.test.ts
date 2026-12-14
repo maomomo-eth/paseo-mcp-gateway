@@ -252,6 +252,7 @@ async function setupEnv(
   };
   await gateway.update({
     ...store.config,
+    worktreeRoot: path.join(tmp, "managed"),
     server: { ...store.config.server, enabled: true, proxyPort: port, publicOrigin: origin },
     projects: [
       { id: "proj-a", name: "Project A", rootPath: projA, checkImage: "node:20-alpine", checkMemoryMiB: 512, permissions: fullPerms, denyGlobs: [] },
