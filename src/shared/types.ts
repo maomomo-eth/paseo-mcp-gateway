@@ -48,11 +48,14 @@ const rulesSchema = z.strictObject({
   denyGlobs: list.default([]),
 });
 export type Rules = z.infer<typeof rulesSchema>;
+export const checkMemoryOptions = [512, 1024, 2048, 4096] as const;
+export const checkMemorySchema = z.literal(checkMemoryOptions).default(1024);
 export const projectSchema = rulesSchema.extend({
   id: idSchema,
   name: z.string().trim().min(1).max(120),
   rootPath: z.string().min(1).max(4096),
   permissions: permissionsSchema,
+  checkMemoryMiB: checkMemorySchema,
   checkImage: z.string().trim().max(200).regex(/^(?:[a-z0-9][a-z0-9._/:-]*(?:@sha256:[a-f0-9]{64})?)?$/).optional(),
   denyGlobs: list.default(defaultDeny),
 });

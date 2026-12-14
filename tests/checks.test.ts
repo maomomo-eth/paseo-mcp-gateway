@@ -237,6 +237,55 @@ function createChecksHarness(
   };
 }
 
+test("隔离验证跳过根目录 dist，其他超限文件报告相对路径", async (t) => {
+  const h = createChecksHarness(t);
+  const { repoA } = h.repos;
+  const artifact = path.join(repoA, "dist", "gateway-relay");
+  fs.mkdirSync(path.dirname(artifact));
+  fs.writeFileSync(artifact, Buffer.alloc(2 * 1024 * 1024 + 1));
+  const args = { projectId: "projA", check: "test" };
+  assert.equal((await h.call("project_run_check", args)).status, "passed");
+  assert.ok(fs.existsSync(artifact));
+  const nested = path.join(repoA, "src", "dist", "large.ts");
+  fs.mkdirSync(path.dirname(nested));
+  fs.copyFileSync(artifact, nested);
+  await assert.rejects(
+    h.call("project_run_check", args),
+    { message: "需要不超过 2 MiB 的普通文件：src/dist/large.ts" },
+  );
+  assert.equal(h.state.runCalls.length, 1);
+});
+
+test("验证内存按项目生效，旧配置默认 1 GiB，不能由工具参数覆盖", async (t) => {
+  const h = createChecksHarness(t);
+  const project = h.config.projects[0];
+  assert.equal(project.checkMemoryMiB, 1024);
+  for (const value of [0, 513, 8192, "1024"]) {
+    assert.equal(configSchema.safeParse({
+      ...h.config, projects: [{ ...project, checkMemoryMiB: value }],
+    }).success, false);
+  }
+  const params = { projectId: project.id, check: "test" };
+  await assert.rejects(h.call("project_run_check", { ...params, checkMemoryMiB: 4096 }));
+  for (const mib of [512, 1024, 2048, 4096] as const) {
+    project.checkMemoryMiB = mib;
+    await h.call("project_run_check", params);
+    const req = h.state.runCalls.at(-1)!;
+    assert.equal(req.memoryMiB, mib);
+    const args = buildDockerRunArgs(req);
+    assert.ok(args.includes(`--memory=${mib}m`));
+    assert.ok(args.includes(`--memory-swap=${mib}m`));
+    assert.ok(args.includes(`NODE_OPTIONS=--max-old-space-size=${mib * 0.75}`));
+  }
+  assert.equal(h.config.projects[1].checkMemoryMiB, 1024);
+  h.state.verifyImpl = async () => {
+    project.checkMemoryMiB = 512;
+    return { imageId: "sha256:" + "a".repeat(64) };
+  };
+  await assert.rejects(h.call("project_run_check", params), /检查配置或工作区已变化/);
+  assert.equal(h.state.runCalls.length, 4);
+});
+
 test("Checks 工具注册、Schema、Docker 安全参数与权限/镜像硬校验", async (t) => {
   const h = createChecksHarness(t);
 
@@ -268,6 +317,7 @@ test("Checks 工具注册、Schema、Docker 安全参数与权限/镜像硬校�
 
   await t.test("buildDockerRunArgs 强制非 root、禁网、只读、资源限制与本地镜像", () => {
     const args = buildDockerRunArgs({
+      memoryMiB: 512,
       image: "local/node-check:20-alpine",
       containerName: "paseo-chk-12345678",
       workDir: "/tmp/isolated-copy",
@@ -714,6 +764,7 @@ test("apply_and_verify 复用批量编辑/补丁、失败自动回滚与幂等�
   const idxFile = path.join(repoA, "src", "index.ts");
 
   await t.test("operations 批量编辑 + 多检查通过 + operationId 幂等不重复写入", async () => {
+    h.config.projects[0].checkMemoryMiB = 2048;
     const orig = fs.readFileSync(idxFile, "utf8");
     const res = await h.call("apply_and_verify", {
       projectId: "projA",
@@ -731,6 +782,7 @@ test("apply_and_verify 复用批量编辑/补丁、失败自动回滚与幂等�
 
     assert.equal(res.status, "passed");
     assert.equal(res.steps.length, 2);
+    assert.deepEqual(h.state.runCalls.map(r => r.memoryMiB), [2048, 2048]);
     assert.deepEqual(res.apply, {
       mode: "batch_edit",
       filesChanged: 1,

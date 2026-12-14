@@ -23,6 +23,8 @@ import {
   type ProjectOption,
 } from "./project-options";
 import {
+  checkMemoryOptions,
+  checkMemorySchema,
   configSchema,
   management,
   relayStatus,
@@ -683,11 +685,22 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                       />
                     ))}
                     {p.permissions.runChecks && (
-                      <SettingsInput
-                        label="隔离验证镜像（本地 Docker）"
-                        initialValue={p.checkImage ?? ""}
-                        onChangeText={checkImage => update({ checkImage })}
-                      />
+                      <>
+                        <SettingsInput
+                          label="隔离验证镜像（本地 Docker）"
+                          initialValue={p.checkImage ?? ""}
+                          onChangeText={checkImage => update({ checkImage })}
+                        />
+                        <SettingsSelect
+                          label="验证容器内存上限"
+                          value={String(p.checkMemoryMiB)}
+                          options={checkMemoryOptions.map(mib => ({
+                            value: String(mib),
+                            label: mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`,
+                          }))}
+                          onValueChange={v => update({ checkMemoryMiB: checkMemorySchema.parse(Number(v)) })}
+                        />
+                      </>
                     )}
                     <RuleFields
                       theme={theme}

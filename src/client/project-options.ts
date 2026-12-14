@@ -1,5 +1,5 @@
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
-import { defaultDeny, permissionsSchema, type Project } from "../shared/types";
+import { checkMemorySchema, defaultDeny, permissionsSchema, type Project } from "../shared/types";
 
 type HostProject = Awaited<
   ReturnType<PluginPaseoApi["projects"]["list"]>
@@ -45,6 +45,7 @@ export function projectDraft(
     name: option?.name ?? "",
     rootPath: option?.rootPath ?? "",
     permissions: permissionsSchema.parse({}),
+    checkMemoryMiB: checkMemorySchema.parse(undefined),
     allowedProviders: [],
     allowedModes: [],
     defaultModes: [],

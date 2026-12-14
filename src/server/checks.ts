@@ -180,8 +180,15 @@ export interface CheckReceiptResponse extends CheckReceipt {
   alreadyFinished?: boolean;
 }
 
+interface CheckConfig {
+  rootHash: string;
+  checkImage: string;
+  checkMemoryMiB: Project["checkMemoryMiB"];
+}
+
 export interface DockerRunRequest {
   image: string;
+  memoryMiB: Project["checkMemoryMiB"];
   containerName: string;
   workDir: string;
   check: CheckKind;
@@ -237,12 +244,11 @@ export function validateTrustedImageName(raw: string | undefined): string {
   return image;
 }
 
-export function buildDockerRunArgs(req: {
-  image: string;
-  containerName: string;
-  workDir: string;
-  check: CheckKind;
-}): string[] {
+export function buildDockerRunArgs(
+  req: Pick<DockerRunRequest, "image" | "memoryMiB" | "containerName" | "workDir" | "check">,
+): string[] {
+  // 给 npm、临时文件和 Node 堆外内存保留四分之一的容器预算。
+  const heapMiB = req.memoryMiB * 3 / 4;
   return [
     "run",
     "--rm",
@@ -254,8 +260,8 @@ export function buildDockerRunArgs(req: {
     "--security-opt=no-new-privileges:true",
     "--read-only",
     "--pids-limit=128",
-    "--memory=512m",
-    "--memory-swap=512m",
+    `--memory=${req.memoryMiB}m`,
+    `--memory-swap=${req.memoryMiB}m`,
     "--cpus=1",
     "--tmpfs=/tmp:rw,noexec,nosuid,size=64m",
     "--tmpfs=/workspace:rw,nosuid,size=256m,uid=65532,gid=65532",
@@ -268,6 +274,8 @@ export function buildDockerRunArgs(req: {
     "HOME=/tmp",
     "-e",
     "npm_config_cache=/tmp/.npm",
+    "-e",
+    `NODE_OPTIONS=--max-old-space-size=${heapMiB}`,
     "-e",
     "CI=true",
     "-e",
@@ -773,6 +781,9 @@ function prepareIsolatedCopy(
       try {
         for (let entry; (entry = handle.readSync());) {
           if (entry.name === ".git" || entry.name === "node_modules") continue;
+          // 根目录的构建产物不作为验证输入，保留源码树内的同名目录。
+          if (srcDir === root && entry.isDirectory() && entry.name === "dist")
+            continue;
           if (!entry.isFile() && !entry.isDirectory()) continue;
           const srcPath = path.join(srcDir, entry.name);
           let safeSrc: string;
@@ -793,7 +804,14 @@ function prepareIsolatedCopy(
                 `工作区文件数超过检查副本上限（最多 ${CHECK_LIMITS.maxCopyFiles} 个）`,
               );
             }
-            const rawInfo = readRawFile(safeSrc, CHECK_LIMITS.maxCopyFileBytes);
+            let rawInfo: ReturnType<typeof readRawFile>;
+            try {
+              rawInfo = readRawFile(safeSrc, CHECK_LIMITS.maxCopyFileBytes);
+            } catch (err) {
+              if (!(err instanceof Denied)) throw err;
+              const relative = path.relative(root, safeSrc).split(path.sep).join("/");
+              throw new Denied(`${err.message}：${relative}`);
+            }
             copiedBytes += rawInfo.bytes;
             if (copiedBytes > CHECK_LIMITS.maxCopyTotalBytes) {
               throw new Denied("工作区源码体积超过检查副本上限（64 MiB）");
@@ -944,14 +962,8 @@ export class Checks {
     this.active.clear();
   }
 
-  private assertScopeAndPermissions(projectId: string): {
-    project: Project & { checkImage?: string };
-    rootPath: string;
-    rootHash: string;
-  } {
-    const project = this.box.project(projectId, "runChecks") as Project & {
-      checkImage?: string;
-    };
+  private assertScopeAndPermissions(projectId: string) {
+    const project = this.box.project(projectId, "runChecks");
     const readProject = this.box.project(projectId, "fsRead");
     const rootPath = this.box.workspaceRoot(projectId);
     if (project.rootPath !== rootPath || readProject.rootPath !== rootPath) {
@@ -964,16 +976,15 @@ export class Checks {
     };
   }
 
-  private assertCheckStartReady(projectId: string): {
-    project: Project & { checkImage?: string };
-    rootPath: string;
-    rootHash: string;
-    checkImage: string;
-  } {
+  private assertCheckStartReady(projectId: string, expected?: CheckConfig): CheckConfig {
     if (this.stopped) throw new Denied("检查服务已停止");
-    const scope = this.assertScopeAndPermissions(projectId);
-    const checkImage = validateTrustedImageName(scope.project.checkImage);
-    return { ...scope, checkImage };
+    const { project, rootHash } = this.assertScopeAndPermissions(projectId);
+    const checkImage = validateTrustedImageName(project.checkImage);
+    const { checkMemoryMiB } = project;
+    if (expected && (rootHash !== expected.rootHash ||
+      checkImage !== expected.checkImage || checkMemoryMiB !== expected.checkMemoryMiB))
+      throw new Denied("检查配置或工作区已变化，请重试");
+    return { rootHash, checkImage, checkMemoryMiB };
   }
 
   private assertConcurrencyAvailable(projectId: string, rootHash: string) {
@@ -1014,7 +1025,7 @@ export class Checks {
     run: ActiveRun,
     receipt: CheckReceipt,
     image: string,
-    configuredImage: string,
+    config: CheckConfig,
     copy: IsolatedCopy,
     checks: CheckKind[],
     totalTimeoutMs: number,
@@ -1048,11 +1059,10 @@ export class Checks {
 
       let outcome: DockerRunOutcome;
       try {
-        const scope = this.assertCheckStartReady(receipt.projectId);
-        if (scope.checkImage !== configuredImage || scope.rootHash !== receipt.rootHash)
-          throw new Denied("验证配置或工作区已变化");
+        this.assertCheckStartReady(receipt.projectId, config);
         outcome = await this.runner.runCheck({
           image,
+          memoryMiB: config.checkMemoryMiB,
           containerName,
           workDir: copy.copyDir,
           check,
@@ -1120,14 +1130,14 @@ export class Checks {
     input: ProjectRunCheckInput,
     signal: AbortSignal,
   ): Promise<CheckReceiptResponse> {
-    const { rootHash, checkImage } = this.assertCheckStartReady(
-      input.projectId,
-    );
+    const config = this.assertCheckStartReady(input.projectId);
+    const { rootHash, checkImage, checkMemoryMiB } = config;
     const fingerprint = stableFingerprint({
       kind: "check",
       check: input.check,
       timeoutMs: input.timeoutMs,
       checkImage,
+      checkMemoryMiB,
     });
 
     const dup = this.lookupIdempotent(
@@ -1143,10 +1153,7 @@ export class Checks {
     if (signal.aborted || this.stopped) throw new Denied("检查已取消");
 
     // 校验镜像异步完成后再次核对权限、幂等与并发槽位
-    const recheck = this.assertCheckStartReady(input.projectId);
-    if (recheck.rootHash !== rootHash || recheck.checkImage !== checkImage) {
-      throw new Denied("检查配置或工作区已变化，请重试");
-    }
+    this.assertCheckStartReady(input.projectId, config);
     const dupAfter = this.lookupIdempotent(
       input.projectId,
       rootHash,
@@ -1197,7 +1204,7 @@ export class Checks {
           activeRun,
           receipt,
           imageId,
-          checkImage,
+          config,
           copy,
           [input.check],
           input.timeoutMs,
@@ -1237,9 +1244,8 @@ export class Checks {
       throw new Denied("checks 不能包含重复项");
     }
 
-    const { rootHash, checkImage } = this.assertCheckStartReady(
-      input.projectId,
-    );
+    const config = this.assertCheckStartReady(input.projectId);
+    const { rootHash, checkImage, checkMemoryMiB } = config;
     const fingerprint = stableFingerprint({
       kind: "apply_and_verify",
       operations: input.operations,
@@ -1252,6 +1258,7 @@ export class Checks {
       rollbackOnFailure: input.rollbackOnFailure,
       timeoutMs: input.timeoutMs,
       checkImage,
+      checkMemoryMiB,
     });
 
     const dup = this.lookupIdempotent(
@@ -1267,10 +1274,7 @@ export class Checks {
     if (signal.aborted || this.stopped) throw new Denied("检查已取消");
 
     // 二次确认权限、配置、幂等与并发槽位，然后再预检修改
-    const recheck = this.assertCheckStartReady(input.projectId);
-    if (recheck.rootHash !== rootHash || recheck.checkImage !== checkImage) {
-      throw new Denied("检查配置或工作区已变化，请重试");
-    }
+    this.assertCheckStartReady(input.projectId, config);
     const dupAfter = this.lookupIdempotent(
       input.projectId,
       rootHash,
@@ -1405,7 +1409,7 @@ export class Checks {
           activeRun,
           receipt,
           imageId,
-          checkImage,
+          config,
           copy,
           input.checks,
           input.timeoutMs,
