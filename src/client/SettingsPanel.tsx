@@ -1,4 +1,4 @@
-import { useMemo, useState, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useRef, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   type PluginSurfaceProps,
@@ -28,8 +28,11 @@ import {
   configSchema,
   management,
   relayStatus,
+  cloudflaredStatus,
+  cloudflaredBinary,
   recent,
   type Config,
+  type CloudflaredSettings,
   type RelayPasswords,
   type RelaySettings,
   type Permission,
@@ -39,7 +42,10 @@ import {
 import { GeminiActions } from "./GeminiActions";
 import { TaskBoard } from "./TaskBoard";
 import { serializeBackup } from "./backup";
-import { clearStaleRelayPasswords } from "./relay-draft";
+import {
+  clearStaleCloudflaredSecrets,
+  clearStaleRelayPasswords,
+} from "./relay-draft";
 import { copyToClipboard, downloadBackup } from "./web";
 
 function Section({
@@ -313,6 +319,13 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     queryFn: () => status({}),
     refetchInterval: 3000,
   });
+  const cfStatusRpc = useRpc(cloudflaredStatus);
+  const cloudflaredQuery = useQuery({
+    queryKey: ["gateway", host.id, "cloudflared"],
+    queryFn: () => cfStatusRpc({}),
+    refetchInterval: 3000,
+  });
+  const cfBinaryRpc = useRpc(cloudflaredBinary);
   const logs = useRpc(recent);
   const [draft, setDraft] = useState<Config>();
   const passwords = useRef<RelayPasswords>({});
@@ -323,6 +336,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     projects: true,
     gateway: false,
     gost: false,
+    cloudflared: false,
     logs: false,
     backup: false,
   });
@@ -334,7 +348,12 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const [picking, setPicking] = useState(false);
   const [notice, setNotice] = useState("");
   const [epoch, setEpoch] = useState(0);
-  const [secretEpoch, setSecretEpoch] = useState({ relay: 0, socks: 0 });
+  const [secretEpoch, setSecretEpoch] = useState({
+    relay: 0,
+    socks: 0,
+    cfToken: 0,
+    cfSocks: 0,
+  });
   const [hover, setHover] = useState("");
   const current = useQuery({
     queryKey: ["gateway", host.id, "config"],
@@ -348,6 +367,30 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     enabled: expanded.logs,
     refetchInterval: 3000,
   });
+  const cfBinary = useQuery({
+    queryKey: ["gateway", host.id, "cloudflared-binary"],
+    queryFn: () => cfBinaryRpc({ action: "info" }),
+    enabled:
+      expanded.cloudflared || !!(draft ?? current.data?.config)?.server.cloudflared,
+    refetchInterval: (q) => (q.state.data?.installing ? 1000 : 5000),
+  });
+  const installCf = useMutation({
+    mutationFn: () => cfBinaryRpc({ action: "install" }),
+    gcTime: 0,
+    onSuccess: async () => {
+      await cfBinary.refetch();
+      setNotice("已开始安装 cloudflared...");
+    },
+    onError: () => setNotice("无法启动 cloudflared 安装，请检查状态与网络"),
+  });
+  const wasCfInstalling = useRef(false);
+  useEffect(() => {
+    const installing = !!cfBinary.data?.installing;
+    if (wasCfInstalling.current && !installing) {
+      void cloudflaredQuery.refetch();
+    }
+    wasCfInstalling.current = installing;
+  }, [cfBinary.data?.installing]);
   const change = useMutation({
     mutationFn: (input: Parameters<typeof call>[0]) =>
       call(
@@ -386,7 +429,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      disabled={change.isPending}
+      disabled={change.isPending || installCf.isPending}
       onHoverIn={() => setHover(label)}
       onHoverOut={() => setHover("")}
       onPress={fn}
@@ -435,6 +478,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     const cleared = clearStaleRelayPasswords(r, next, passwords.current);
     if (cleared.clearRelay || cleared.clearSocks) {
       setSecretEpoch((prev) => ({
+        ...prev,
         relay: prev.relay + (cleared.clearRelay ? 1 : 0),
         socks: prev.socks + (cleared.clearSocks ? 1 : 0),
       }));
@@ -443,8 +487,32 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   };
   const socks = (update: Partial<RelaySettings["socks"]>) =>
     profile({ socks: { ...r.socks, ...update } });
-  const password = (key: keyof RelayPasswords, value: string) => {
+  const cfCfg = cfg.cloudflared;
+  const cfProfile = (update: Partial<CloudflaredSettings>) => {
+    const next = { ...cfCfg, ...update };
+    const cleared = clearStaleCloudflaredSecrets(
+      cfCfg,
+      next,
+      passwords.current,
+    );
+    if (cleared.clearSocks) {
+      setSecretEpoch((prev) => ({ ...prev, cfSocks: prev.cfSocks + 1 }));
+    }
+    edit({ cloudflared: next });
+  };
+  const cfSocks = (update: Partial<CloudflaredSettings["socks"]>) =>
+    cfProfile({ socks: { ...cfCfg.socks, ...update } });
+  const password = (
+    key: "relay" | "socks" | "cloudflaredToken" | "cloudflaredSocks",
+    value: string,
+  ) => {
     passwords.current[key] = value;
+    edit({});
+  };
+  const clearCfToken = () => {
+    delete passwords.current.cloudflaredToken;
+    passwords.current.clearCloudflaredToken = true;
+    setSecretEpoch((prev) => ({ ...prev, cfToken: prev.cfToken + 1 }));
     edit({});
   };
   const save = () => {
@@ -484,6 +552,33 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
       setNotice("连接目标已改变，请重新输入 Relay 密码");
       return;
     }
+    const prevCf = saved.cloudflared;
+    const rawCfToken = passwords.current.cloudflaredToken?.trim();
+    if (rawCfToken && !/^[A-Za-z0-9+/_=-]{16,4096}$/.test(rawCfToken)) {
+      setNotice("Cloudflared Token 格式无效，请只填写纯 Token 字符串");
+      return;
+    }
+    const cfTokenAvailable =
+      !!rawCfToken ||
+      (prevCf.hasToken && !passwords.current.clearCloudflaredToken);
+    if (cfg.server.cloudflared && !cfTokenAvailable) {
+      setNotice("启用 Cloudflared 时需要填写 Tunnel Token");
+      return;
+    }
+    if (cfg.server.cloudflared && cfCfg.socks.enabled && !cfCfg.socks.host) {
+      setNotice("请填写已启用的 Cloudflared SOCKS5 主机");
+      return;
+    }
+    const cfSocksMoved = changed(cfCfg.socks, prevCf.socks);
+    if (
+      prevCf.socks.hasPassword &&
+      cfCfg.socks.username &&
+      cfSocksMoved &&
+      !passwords.current.cloudflaredSocks
+    ) {
+      setNotice("Cloudflared SOCKS5 身份或地址已改变，请重新输入代理密码");
+      return;
+    }
     const result = configSchema.safeParse(cfg);
     if (!result.success) {
       const issue = result.error.issues[0];
@@ -518,6 +613,50 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
       : relay.isError
         ? "状态读取失败"
         : "正在读取隧道状态";
+  const cfSummary = !cfg.server.cloudflared
+    ? "未启用"
+    : cloudflaredQuery.data
+      ? {
+          off: "隧道已停止",
+          connecting: "正在连接",
+          connected: "隧道已连接",
+          retrying: "连接中断，正在重试",
+          invalid: "Tunnel Token 无效，请检查后重新保存",
+          missing: "未找到 cloudflared 可执行文件",
+          failed: "Cloudflared 未启动，请检查程序与目录权限",
+        }[cloudflaredQuery.data]
+      : cloudflaredQuery.isError
+        ? "状态读取失败"
+        : "正在读取隧道状态";
+  const cfTokenCleared =
+    !!passwords.current.clearCloudflaredToken &&
+    !passwords.current.cloudflaredToken?.trim();
+  const binaryInfo = cfBinary.data;
+  const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  const binaryHint = !binaryInfo
+    ? "正在检查 cloudflared 程序状态..."
+    : binaryInfo.installing
+      ? binaryInfo.progress?.stage === "verifying"
+        ? "正在校验 SHA-256..."
+        : binaryInfo.progress?.stage === "extracting"
+          ? "正在解压 macOS 安装包..."
+          : binaryInfo.progress?.total
+            ? `正在下载 cloudflared (${formatMb(binaryInfo.progress.downloaded)} / ${formatMb(binaryInfo.progress.total)} MB)...`
+            : `正在下载 cloudflared (${formatMb(binaryInfo.progress?.downloaded ?? 0)} MB)...`
+      : binaryInfo.installed
+        ? binaryInfo.source === "data"
+          ? `已安装内置托管版${binaryInfo.version ? ` · ${binaryInfo.version}` : ""}`
+          : `已检测到系统版${binaryInfo.version ? ` · ${binaryInfo.version}` : ""}`
+        : `未安装 cloudflared（内置托管固定版本 ${binaryInfo.pinnedVersion}）`;
+  const installLabel = !binaryInfo
+    ? ""
+    : !binaryInfo.installed
+      ? `一键安装 cloudflared (${binaryInfo.pinnedVersion})`
+      : binaryInfo.source === "system"
+        ? `安装插件托管版 (${binaryInfo.pinnedVersion})`
+        : binaryInfo.version && binaryInfo.version !== binaryInfo.pinnedVersion
+          ? `更新至 ${binaryInfo.pinnedVersion}`
+          : `重新安装 (${binaryInfo.pinnedVersion})`;
   const backup = async (download: boolean) => {
     try {
       const json = serializeBackup(saved);
@@ -762,7 +901,8 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
             label="启用 GOST Relay"
             value={cfg.server.gostRelay}
             onValueChange={(gostRelay) => {
-              passwords.current = {};
+              delete passwords.current.relay;
+              delete passwords.current.socks;
               server({ gostRelay });
             }}
           />
@@ -859,6 +999,154 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
                       r.socks.hasPassword ? "已设置，留空不变" : "未设置"
                     }
                     onChangeText={(s) => password("socks", s)}
+                  />
+                </>
+              )}
+            </>
+          )}
+        </Section>
+        <Section
+          {...section("cloudflared")}
+          title="Cloudflared 隧道"
+          summary={cfSummary}
+        >
+          <Text style={muted}>{binaryHint}</Text>
+          {binaryInfo?.error && !binaryInfo.installing && (
+            <Text style={{ fontSize: small, color: c.statusDanger }}>
+              {binaryInfo.error}
+            </Text>
+          )}
+          {binaryInfo?.supported && !binaryInfo.installing && (
+            <View style={row}>
+              {action("Download", installLabel, () => installCf.mutate(), true)}
+            </View>
+          )}
+          {binaryInfo && !binaryInfo.supported && (
+            <Text style={muted}>
+              当前系统架构暂不支持自动下载，请手动放置 cloudflared
+              到数据目录或系统路径。
+            </Text>
+          )}
+          {saved.cloudflared.socks.enabled && saved.cloudflared.socks.host && (
+            <Text style={muted}>下载将复用已保存的 SOCKS5 前置代理</Text>
+          )}
+          <SettingsSwitch
+            label="启用 Cloudflared 隧道"
+            value={cfg.server.cloudflared}
+            onValueChange={(cloudflared) => {
+              delete passwords.current.cloudflaredToken;
+              delete passwords.current.cloudflaredSocks;
+              delete passwords.current.clearCloudflaredToken;
+              server({ cloudflared });
+            }}
+          />
+          {cfg.server.cloudflared && (
+            <>
+              {!cfg.server.publicOrigin && (
+                <Text style={muted}>待配置 HTTPS 域名，外部访问已阻止</Text>
+              )}
+              <Text style={muted}>
+                请在 Cloudflare Zero Trust 创建 Remotely-managed Tunnel，并将 Public
+                Hostname 指向 http://127.0.0.1:{cfg.server.proxyPort}，保持 Host
+                透传并启用 HTTPS。
+              </Text>
+              <SettingsInput
+                key={"cf-token-" + secretEpoch.cfToken}
+                label="Tunnel Token"
+                initialValue={passwords.current.cloudflaredToken}
+                secureTextEntry
+                placeholder={
+                  cfTokenCleared
+                    ? "已标记清除，可粘贴新 Token"
+                    : cfCfg.hasToken
+                      ? "已设置，留空不变"
+                      : "粘贴 Cloudflare Tunnel Token"
+                }
+                onChangeText={(s) => password("cloudflaredToken", s)}
+              />
+              {saved.cloudflared.hasToken && !passwords.current.clearCloudflaredToken && (
+                <View style={row}>
+                  {action(
+                    "Trash2",
+                    "清除已保存 Token",
+                    clearCfToken,
+                    true,
+                    true,
+                  )}
+                </View>
+              )}
+              {cfTokenCleared && (
+                <Text style={muted}>
+                  已标记清除已保存 Token，保存后生效（可点击顶部撤销）。
+                </Text>
+              )}
+              <SettingsSelect
+                label="传输协议"
+                value={cfCfg.socks.enabled ? "http2" : cfCfg.protocol}
+                disabled={cfCfg.socks.enabled}
+                options={
+                  cfCfg.socks.enabled
+                    ? [{ label: "HTTP/2（SOCKS5 已锁定）", value: "http2" }]
+                    : [
+                        { label: "自动（优先 QUIC）", value: "auto" },
+                        { label: "QUIC", value: "quic" },
+                        { label: "HTTP/2", value: "http2" },
+                      ]
+                }
+                onValueChange={(protocol) => cfProfile({ protocol })}
+              />
+              {!cfCfg.socks.enabled && (
+                <SettingsSelect
+                  label="边缘节点 IP 版本"
+                  value={cfCfg.edgeIpVersion}
+                  options={[
+                    { label: "自动", value: "auto" },
+                    { label: "仅 IPv4", value: "4" },
+                    { label: "仅 IPv6", value: "6" },
+                  ]}
+                  onValueChange={(edgeIpVersion) =>
+                    cfProfile({ edgeIpVersion })
+                  }
+                />
+              )}
+              <SettingsSwitch
+                label="SOCKS5 前置代理（实验性，仅 HTTP/2）"
+                value={cfCfg.socks.enabled}
+                onValueChange={(enabled) => cfSocks({ enabled })}
+              />
+              {cfCfg.socks.enabled && (
+                <>
+                  <Text style={muted}>
+                    官方 cloudflared 原生不支持出站 SOCKS5（且会忽略
+                    HTTP_PROXY / ALL_PROXY）。启用后插件会通过本机 TCP→SOCKS5
+                    转发器与测试版边缘参数强制走 HTTP/2，不支持 QUIC；如需原生代理建议使用
+                    GOST Relay 或宿主机 TUN 透明代理。
+                  </Text>
+                  <SettingsInput
+                    label="SOCKS5 主机"
+                    initialValue={cfCfg.socks.host}
+                    onChangeText={(host) => cfSocks({ host })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 端口"
+                    initialValue={String(cfCfg.socks.port)}
+                    onChangeText={(s) => cfSocks({ port: Number(s) })}
+                  />
+                  <SettingsInput
+                    label="SOCKS5 用户名"
+                    initialValue={cfCfg.socks.username}
+                    placeholder="匿名"
+                    onChangeText={(username) => cfSocks({ username })}
+                  />
+                  <SettingsInput
+                    key={"cf-socks-pw-" + secretEpoch.cfSocks}
+                    label="SOCKS5 密码"
+                    initialValue={passwords.current.cloudflaredSocks}
+                    secureTextEntry
+                    placeholder={
+                      cfCfg.socks.hasPassword ? "已设置，留空不变" : "未设置"
+                    }
+                    onChangeText={(s) => password("cloudflaredSocks", s)}
                   />
                 </>
               )}

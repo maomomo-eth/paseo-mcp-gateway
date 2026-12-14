@@ -9,6 +9,7 @@
   "scripts": {
     "build:relay": "go build -C relay -trimpath -buildvcs=false -o ../dist/gateway-relay .",
     "test:relay": "go test -C relay -race ./...",
+    "install:cloudflared": "tsx scripts/install-cloudflared.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc && node --input-type=module -e \"import {cpSync,copyFileSync,writeFileSync} from 'node:fs'; const d='dist/plugin/'; cpSync('src',d,{recursive:true}); copyFileSync('manifest.json',d+'paseo-plugin.json'); for(const [k,x] of [['server','ts'],['client','tsx']]) writeFileSync(d+'index.'+k+'.'+x,'export { default } from \\x22./'+k+'/index\\x22;\\n','utf8')\"",
     "start": "tsx -e \"import { standalone } from './src/server/index'; standalone()\"",

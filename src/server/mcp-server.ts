@@ -14,7 +14,12 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { idSchema, type Config, type RelayPasswords } from "../shared/types";
+import {
+  idSchema,
+  type CloudflaredBinaryInfo,
+  type Config,
+  type RelayPasswords,
+} from "../shared/types";
 import { Sandbox, Denied } from "./sandbox";
 import { Audit } from "./audit-log";
 import { Store } from "./config-store";
@@ -22,6 +27,20 @@ import { Bridge, type PaseoHostAdapter } from "./paseo-bridge";
 import { agentTools } from "./tools/agent-tools";
 import { GeminiOAuth } from "./gemini-oauth";
 import { GostRelay } from "./gost-relay";
+import {
+  CloudflaredTunnel,
+  resolveCloudflaredBinary,
+  type CloudflaredOptions,
+} from "./cloudflared";
+import {
+  CLOUDFLARED_ASSETS,
+  CLOUDFLARED_VERSION,
+  detectCloudflaredVersion,
+  installCloudflared,
+  isPlatformSupported,
+  sanitizeInstallError,
+  type InstallCloudflaredOptions,
+} from "./cloudflared-installer";
 import { fsTools } from "./tools/fs-tools";
 import { gitTools } from "./tools/git-tools";
 import { contextTools } from "./tools/context-tools";
@@ -219,12 +238,24 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
 }
 
 type Cancel = (reason?: string, closeServer?: boolean, notifySdk?: boolean) => void;
+export type GatewayOptions = {
+  cloudflared?: CloudflaredOptions;
+  installer?: Partial<InstallCloudflaredOptions>;
+};
 export class Gateway {
   readonly tasks: Tasks;
   readonly checks: Checks;
   readonly bridge: Bridge;
   readonly audit: Audit;
   readonly relay: GostRelay;
+  readonly cloudflared: CloudflaredTunnel;
+  private readonly installerOpts: Partial<InstallCloudflaredOptions>;
+  private cfInstallState: {
+    installing: boolean;
+    progress?: CloudflaredBinaryInfo["progress"];
+    error?: string;
+  } = { installing: false };
+  private cfInstallPromise?: Promise<void>;
   private proxy?: ReturnType<typeof createServer>;
   private oauth?: GeminiOAuth;
   private inflight = new Map<string, Set<Cancel>>();
@@ -266,14 +297,95 @@ export class Gateway {
   constructor(
     readonly store: Store,
     adapter: PaseoHostAdapter,
+    options: GatewayOptions = {},
   ) {
     const box = new Sandbox(() => store.config, store.dir);
     this.audit = new Audit(store.dir);
     this.relay = new GostRelay(store.dir);
+    this.cloudflared = new CloudflaredTunnel(store.dir, options.cloudflared);
+    this.installerOpts = options.installer ?? {};
     this.tasks = new Tasks(box);
     this.checks = new Checks(box);
     this.bridge = new Bridge(box, adapter, () => this.currentSessionKey(), this.tasks);
     this.makeServer = catalog(box, this.bridge, this.audit, this.tasks, this.checks);
+  }
+  async cloudflaredBinaryInfo(): Promise<CloudflaredBinaryInfo> {
+    const resolved = resolveCloudflaredBinary(
+      this.store.dir,
+      this.cloudflared.systemPaths,
+    );
+    const version = resolved.ok
+      ? await detectCloudflaredVersion(resolved.path)
+      : undefined;
+    const supported = isPlatformSupported(
+      this.installerOpts.platform,
+      this.installerOpts.arch,
+      this.installerOpts.assets ?? CLOUDFLARED_ASSETS,
+    );
+    return {
+      installed: resolved.ok,
+      source: resolved.ok ? resolved.source : "none",
+      version,
+      pinnedVersion: CLOUDFLARED_VERSION,
+      supported,
+      installing: this.cfInstallState.installing,
+      progress: this.cfInstallState.progress,
+      error: this.cfInstallState.error,
+    };
+  }
+  async startCloudflaredInstall(): Promise<CloudflaredBinaryInfo> {
+    if (this.stopped) throw new Denied("网关已停止");
+    if (this.cfInstallState.installing) {
+      throw new Denied("cloudflared 正在安装中，请稍候");
+    }
+    const supported = isPlatformSupported(
+      this.installerOpts.platform,
+      this.installerOpts.arch,
+      this.installerOpts.assets ?? CLOUDFLARED_ASSETS,
+    );
+    if (!supported) {
+      throw new Denied("当前系统架构暂不支持自动下载 cloudflared");
+    }
+    const proxy =
+      this.installerOpts.proxy ?? this.store.cloudflaredSocksProxy();
+    this.cfInstallState = {
+      installing: true,
+      progress: { stage: "downloading", downloaded: 0 },
+    };
+    this.cfInstallPromise = (async () => {
+      try {
+        await installCloudflared(this.store.dir, {
+          ...this.installerOpts,
+          proxy,
+          onProgress: (progress) => {
+            if (this.cfInstallState.installing) {
+              this.cfInstallState = { installing: true, progress };
+            }
+          },
+        });
+        this.cfInstallState = { installing: false };
+        await this.enqueue(async () => {
+          if (
+            !this.stopped &&
+            this.proxy &&
+            this.store.config.server.enabled &&
+            this.store.config.server.cloudflared
+          ) {
+            await this.cloudflared.stop();
+            await this.syncCloudflared(this.store.config);
+          }
+        });
+      } catch (err) {
+        this.cfInstallState = {
+          installing: false,
+          error: sanitizeInstallError(err),
+        };
+      }
+    })();
+    void this.cfInstallPromise.finally(() => {
+      this.cfInstallPromise = undefined;
+    });
+    return this.cloudflaredBinaryInfo();
   }
   state() {
     return {
@@ -333,6 +445,16 @@ export class Gateway {
   private syncRelay({ server }: Config) {
     return this.relay.sync(server.proxyPort, this.store.relayPayload());
   }
+  private async syncCloudflared({ server }: Config) {
+    const payload =
+      server.enabled && server.cloudflared
+        ? this.store.cloudflaredPayload()
+        : undefined;
+    await this.cloudflared.sync(payload);
+    if (server.enabled && server.cloudflared && !payload && !this.stopped) {
+      this.cloudflared.status = "invalid";
+    }
+  }
   private enqueue<T>(fn: () => Promise<T>) {
     const job = this.pending.then(fn);
     this.pending = job.then(
@@ -345,7 +467,10 @@ export class Gateway {
     return this.enqueue(async () => {
       if (this.stopped) return;
       const { server } = this.store.config;
-      if (!server.enabled || (!server.publicOrigin && !server.gostRelay))
+      if (
+        !server.enabled ||
+        (!server.publicOrigin && !server.gostRelay && !server.cloudflared)
+      )
         return;
       try {
         const { oauth, app } = this.prepare(server.publicOrigin);
@@ -359,7 +484,10 @@ export class Gateway {
         this.oauth = oauth;
         this.publicApp = app;
         if (server.gostRelay) await this.syncRelay(this.store.config);
-        if (this.stopped) await this.relay.stop();
+        if (server.cloudflared) await this.syncCloudflared(this.store.config);
+        if (this.stopped) {
+          await Promise.all([this.relay.stop(), this.cloudflared.stop()]);
+        }
       } catch {
         this.error = "监听失败，请检查端口是否被占用";
       }
@@ -374,7 +502,7 @@ export class Gateway {
     this.checks.stop();
     this.cancelAllInflight();
     return this.enqueue(async () => {
-      await this.relay.stop();
+      await Promise.all([this.relay.stop(), this.cloudflared.stop()]);
       if (this.proxy) this.close(this.proxy);
       this.oauth?.clearPending();
       this.proxy = undefined;
@@ -397,7 +525,11 @@ export class Gateway {
           : this.prepare(origin);
       let proxy: typeof this.proxy;
       try {
-        if (origin || (next.server.enabled && next.server.gostRelay))
+        if (
+          origin ||
+          (next.server.enabled &&
+            (next.server.gostRelay || next.server.cloudflared))
+        )
           proxy =
             prev?.listening && old.server.proxyPort === next.server.proxyPort
               ? prev
@@ -417,16 +549,23 @@ export class Gateway {
       this.proxy = proxy;
       this.oauth = prepared.oauth;
       this.publicApp = prepared.app;
-      if (prev !== proxy || !next.server.gostRelay) await this.relay.stop();
+      if (prev !== proxy || !next.server.enabled || !next.server.gostRelay)
+        await this.relay.stop();
+      if (prev !== proxy || !next.server.enabled || !next.server.cloudflared)
+        await this.cloudflared.stop();
       if (prev && prev !== proxy) this.close(prev);
       if (this.stopped) {
+        await Promise.all([this.relay.stop(), this.cloudflared.stop()]);
         if (this.proxy) this.close(this.proxy);
         this.proxy = undefined;
         this.oauth = undefined;
         this.publicApp = undefined;
         throw new Denied("网关已停止");
       }
-      if (proxy && next.server.gostRelay) await this.syncRelay(next);
+      if (proxy && next.server.enabled && next.server.gostRelay)
+        await this.syncRelay(next);
+      if (proxy && next.server.enabled && next.server.cloudflared)
+        await this.syncCloudflared(next);
       this.error = undefined;
       return this.state();
     });

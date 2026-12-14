@@ -14,7 +14,13 @@ import {
   updatePasswords,
   validateRelay,
 } from "./relay-profile";
+import {
+  cloudflaredPayload,
+  updateCloudflaredSecrets,
+  validateCloudflared,
+} from "./cloudflared-profile";
 import { Denied, inside, matches } from "./sandbox";
+import type { Socks5ProxyConfig } from "./socks5-bridge";
 
 // 与公开配置分开校验。只保存已配对的客户端，不保留注册请求、配对码或授权码。
 export const authMethodSchema = z.enum(["none", "client_secret_post"]);
@@ -103,7 +109,9 @@ export class Store {
     delete saved.server.host;
     delete saved.server.port;
     delete saved.server.authToken;
-    this.passwords = relayPasswords.parse(saved.relaySecrets ?? {});
+    const { clearCloudflaredToken: _, ...loadedSecrets } =
+      relayPasswords.parse(saved.relaySecrets ?? {});
+    this.passwords = loadedSecrets;
     delete saved.relaySecrets;
     const restored = sessionSchema.safeParse(saved.oauthSession);
     if (restored.success) this.session = restored.data;
@@ -120,11 +128,12 @@ export class Store {
     delete saved.server.gostSource;
     // 启动时保留已固定的真实根路径；不能因目录被替换为链接而自动改授权。
     this.config = this.validate(saved, false);
-    this.save(this.config);
+    this.save(this.config, {}, false);
   }
   validate(input: unknown, resolve = true) {
     const cfg = configSchema.parse(input);
     validateRelay(cfg);
+    validateCloudflared(cfg);
     matches(cfg.globalRules.denyGlobs);
     if (cfg.server.proxyPort === 6768) throw new Denied("该端口已停用");
     const roots: string[] = [],
@@ -158,13 +167,43 @@ export class Store {
   relayPayload() {
     return relayPayload(this.config, this.passwords);
   }
-  save(next: Config, input: RelayPasswords = {}) {
-    const passwords = updatePasswords(
+  cloudflaredPayload() {
+    return cloudflaredPayload(this.config, this.passwords);
+  }
+  cloudflaredSocksProxy(): Socks5ProxyConfig | undefined {
+    const socks = this.config.cloudflared.socks;
+    if (!socks.enabled || !socks.host) return undefined;
+    return {
+      host: socks.host,
+      port: socks.port,
+      username: socks.username || undefined,
+      password: socks.username
+        ? (this.passwords.cloudflaredSocks ?? "")
+        : undefined,
+    };
+  }
+  save(next: Config, input: RelayPasswords = {}, strict = true) {
+    const relaySecrets = updatePasswords(
       next.relay,
       this.config.relay,
       this.passwords,
       input,
     );
+    const cfSecrets = updateCloudflaredSecrets(
+      next.cloudflared,
+      this.config.cloudflared,
+      next.server.cloudflared,
+      this.passwords,
+      input,
+      strict,
+    );
+    const passwords: RelayPasswords = {};
+    if (relaySecrets.relay !== undefined) passwords.relay = relaySecrets.relay;
+    if (relaySecrets.socks !== undefined) passwords.socks = relaySecrets.socks;
+    if (cfSecrets.cloudflaredToken !== undefined)
+      passwords.cloudflaredToken = cfSecrets.cloudflaredToken;
+    if (cfSecrets.cloudflaredSocks !== undefined)
+      passwords.cloudflaredSocks = cfSecrets.cloudflaredSocks;
     // 切换入口、停用或撤销时，与配置一起原子更新，防止重启后恢复旧授权。
     this.write(next, passwords, activeSession(this.session, next));
   }
