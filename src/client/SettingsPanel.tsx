@@ -722,7 +722,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
         <Section
           {...section("tasks")}
           title="任务中心"
-          summary="状态、租约、检查、独立完成率与人工委派"
+          summary="状态、租约、检查、独立完成率、人工委派与工作区清理"
         >
           <TaskBoard
             host={host}

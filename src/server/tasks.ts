@@ -3,11 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { idSchema } from "../shared/types";
+import { idSchema, type closeTask } from "../shared/types";
 import { atomic } from "./config-store";
 import type { Register } from "./mcp-server";
 import { Denied, existing, Sandbox } from "./sandbox";
 import { parseUnifiedDiff } from "./tools/batch-tools";
+import { cleanupBlocker, removeLinkedWorktree } from "./workspaces";
 
 const defaultLeaseMs = 60_000;
 const maxFiles = 100;
@@ -37,6 +38,7 @@ const taskSchema = z.strictObject({
   ...key,
   workspaceId: idSchema.optional(),
   rootKey: z.string().regex(/^[a-f0-9]{64}$/),
+  cleanedProjectKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   goal,
   summary,
   baseline: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).nullable(),
@@ -142,6 +144,7 @@ function changedPaths(tool: string, args: Record<string, unknown>): unknown[] {
 }
 
 export class Tasks {
+  readonly writers = new Map<string, "write" | "cleanup">();
   private readonly file: string;
   private readonly leaseMs: number;
   private tasks: Task[] = [];
@@ -173,6 +176,10 @@ export class Tasks {
       if (index < 0) throw new Denied("任务数量已达上限，请先关闭旧任务");
       next.splice(index, 1);
     }
+    this.persist(next);
+  }
+
+  private persist(next: Task[]) {
     fs.mkdirSync(this.box.dataDir, { recursive: true, mode: 0o700 });
     atomic(this.file, next);
     this.tasks = next;
@@ -535,12 +542,20 @@ export class Tasks {
   }
 
   private view(task: Task) {
-    const { rootKey: _rk, recordedCheckIds: _rc, ...view } = task;
+    const { rootKey: _rk, recordedCheckIds: _rc, cleanedProjectKey, ...view } = task;
     const project = this.box.config().projects.find((p) => p.id === task.projectId);
     const visibleBaseline = project?.permissions.gitRead ? task.baseline : null;
-    const visibleFiles = this.paths(task, task.changedFiles);
+    // 工作树已移除后只按原项目核验历史记录，不再解析或展示原文件路径。
+    if (cleanedProjectKey) {
+      this.scope(task.projectId, undefined, (root) => {
+        if (task.status !== "closed" || !project?.permissions.allowWorktreeAccess ||
+            cleanedProjectKey !== rootKey(root)) throw new Denied();
+      });
+    }
+    const visibleFiles = cleanedProjectKey ? [] : this.paths(task, task.changedFiles);
     return {
       ...view,
+      ...(cleanedProjectKey ? { workspaceCleaned: true } : {}),
       baseline: visibleBaseline,
       changedFiles: visibleFiles,
       stats: { ...task.stats },
@@ -557,6 +572,84 @@ export class Tasks {
         return [];
       }
     });
+  }
+
+  panelBoard() {
+    return this.board().map(task => {
+      if (!task.workspaceId || task.workspaceCleaned) return task;
+      const main = this.box.workspaceRoot(task.projectId);
+      const linkedPath = this.box.inWorkspace(task.projectId, task.workspaceId,
+        () => this.box.workspaceRoot(task.projectId));
+      return linkedPath === main ? task : { ...task, linkedPath };
+    });
+  }
+
+  private close(task: Task, summary = task.summary) {
+    if (task.status !== "open") throw new Denied("任务已关闭");
+    if (this.activeTransactions.get(task.rootKey)?.size)
+      throw new Denied("工作区存在未结束的后台验证事务，暂不允许关闭任务");
+    const next: Task = {
+      ...task, status: "closed", summary, updatedAt: Date.now(), leaseUntil: 0,
+    };
+    this.save(next);
+    return next;
+  }
+
+  async closeFromPanel(
+    input: z.infer<typeof closeTask.input>,
+    isChecking?: (root: string) => boolean,
+  ) {
+    const { projectId, taskId, workspaceId } = input;
+    const task = this.tasks.find(t => t.projectId === projectId && t.taskId === taskId);
+    if (!task || task.cleanedProjectKey || task.workspaceId !== workspaceId ||
+        task.status !== input.status || task.updatedAt !== input.updatedAt)
+      throw new Denied("任务已变化，请刷新后重新确认");
+    const root = this.scope(projectId, workspaceId, dir => dir);
+    if (rootKey(root) !== task.rootKey) throw new Denied("任务工作区已改变");
+    if (this.writers.has(root) || this.hasActiveTransaction(root))
+      throw new Denied("工作区正在写入或验证，请稍后重试");
+    if (!input.cleanup) {
+      this.close(task);
+      return { cleaned: false };
+    }
+    if (!workspaceId || root === this.box.workspaceRoot(projectId))
+      throw new Denied("主工作区不可清理");
+    if (this.tasks.some(t => t !== task && t.rootKey === task.rootKey && t.status === "open"))
+      throw new Denied("工作区仍有其他进行中的任务");
+
+    const authorize = () => this.box.inWorkspace(projectId, workspaceId, () => {
+      this.box.project(projectId, "gitRead");
+      this.box.project(projectId, "fsDelete");
+      return this.box.gitRepository(projectId, "gitWrite");
+    });
+    const target = authorize();
+    this.writers.set(root, "cleanup");
+    try {
+      const blocker = await cleanupBlocker(this.box, projectId, workspaceId, target)
+        .catch(() => "无法核实工作区状态");
+      if (blocker) throw new Denied(blocker + "，未清理");
+      if (isChecking?.(root)) throw new Denied("工作区有排队或运行中的检查，未清理");
+      const current = authorize();
+      const main = this.box.gitRepository(projectId, "gitWrite");
+      if (current.cwd !== root || current.gitDir !== target.gitDir || main.cwd === root ||
+          !this.tasks.includes(task) || this.hasActiveTransaction(root))
+        throw new Denied("任务或工作区已变化，请刷新后重新确认");
+      // 先持久化关闭状态。Git 拒绝删除时，仍可从已关闭任务重试。
+      if (task.status === "open") this.close(task);
+      try {
+        await removeLinkedWorktree(main, root);
+      } catch {
+        throw new Denied("任务已关闭，Git 清理失败，请检查工作树状态后重试");
+      }
+      const cleanedProjectKey = rootKey(main.cwd);
+      this.persist(this.tasks.map(t =>
+        t.projectId === projectId && t.workspaceId === workspaceId && t.status === "closed"
+          ? { ...t, cleanedProjectKey } : t,
+      ));
+      return { cleaned: true };
+    } finally {
+      this.writers.delete(root);
+    }
   }
 
   completionStats(): { completedTotal: number; completedWithoutAgent: number } {
@@ -588,6 +681,7 @@ export class Tasks {
       progress, completedItems, pendingItems, blockers, nextSteps, dependencies,
     }) =>
       this.scope(projectId, workspaceId, (root) => {
+        if (this.writers.get(root) === "cleanup") throw new Denied("工作区正在清理");
         const validatedDeps = dependencies
           ? this.validateDependencies(undefined, dependencies)
           : undefined;
@@ -675,20 +769,7 @@ export class Tasks {
     add("task_close", "关闭任务并释放写租约", {
       ...key, summary: summary.optional(),
     }, ({ projectId, taskId, summary }) => {
-      const task = this.open(projectId, taskId);
-      const activeHolds = this.activeTransactions.get(task.rootKey);
-      if (activeHolds && activeHolds.size > 0) {
-        throw new Denied("工作区存在未结束的后台验证事务，暂不允许关闭任务");
-      }
-      const next: Task = {
-        ...task,
-        status: "closed",
-        summary: summary ?? task.summary,
-        updatedAt: Date.now(),
-        leaseUntil: 0,
-      };
-      this.save(next);
-      return this.view(next);
+      return this.view(this.close(this.open(projectId, taskId), summary));
     });
   }
 }

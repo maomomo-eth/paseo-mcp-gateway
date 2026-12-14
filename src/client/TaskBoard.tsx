@@ -14,6 +14,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
+  closeTask,
   delegateTask,
   taskBoard,
   type Project,
@@ -400,6 +401,11 @@ export function TaskBoard({
     {},
   );
   const [delegating, setDelegating] = useState<TaskBoardItem | null>(null);
+  const [closing, setClosing] = useState<{
+    task: TaskBoardItem;
+    cleanup: boolean;
+  } | null>(null);
+  const runClose = useRpc(closeTask);
 
   const query = useQuery({
     queryKey: ["gateway", host.id, "task-board"],
@@ -412,6 +418,16 @@ export function TaskBoard({
     () => new Map(projects.map((p) => [p.id, p])),
     [projects],
   );
+  const closeMutation = useMutation({
+    mutationFn: runClose,
+    gcTime: 0,
+    retry: false,
+    onSuccess: () => setClosing(null),
+    onSettled: () => void query.refetch(),
+  });
+  const permissions = closing && projectById.get(closing.task.projectId)?.permissions;
+  const missingPermission = closing?.cleanup &&
+    !(permissions?.gitRead && permissions.gitWrite && permissions.fsDelete);
 
   const allTasks = query.data ?? [];
   const now = Date.now();
@@ -437,6 +453,43 @@ export function TaskBoard({
     flexWrap: "wrap",
     gap: 8,
   } as const;
+
+  const action = (
+    label: string,
+    icon: "CircleCheck" | "Trash2" | "X" | "Bot",
+    onPress: () => void,
+    disabled = false,
+    accessibilityLabel = label,
+  ) => {
+    const color = icon === "Trash2" ? c.statusDanger : c.foreground;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        disabled={disabled}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          ...row,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: c.border,
+          opacity: disabled ? 0.5 : 1,
+          backgroundColor: pressed ? c.surface2 : c.surface0,
+        })}
+      >
+        <Icon name={icon} size={15} color={color} />
+        <Text style={{ fontSize: small, color }}>{label}</Text>
+      </Pressable>
+    );
+  };
+  const confirmAction = (task: TaskBoardItem, cleanup: boolean) => {
+    closeMutation.reset();
+    setClosing({ task, cleanup });
+  };
+  const cleanupLabel = (task: TaskBoardItem) =>
+    task.status === "open" ? "关闭并清理工作区" : "清理工作区";
 
   const metricCard = (label: string, value: string, hint?: string) => (
     <View
@@ -665,13 +718,15 @@ export function TaskBoard({
                 </View>
 
                 <View style={{ gap: 4 }}>
-                  <Text style={muted}>
-                    变更文件（{task.changedFiles.length}）
-                  </Text>
-                  {task.changedFiles.length === 0 ? (
+                  {task.workspaceCleaned ? (
+                    <Text style={muted}>工作区已清理</Text>
+                  ) : task.changedFiles.length === 0 ? (
                     <Text style={muted}>尚无记录的变更文件</Text>
                   ) : (
                     <>
+                      <Text style={muted}>
+                        变更文件（{task.changedFiles.length}）
+                      </Text>
                       {shownFiles.map((file) => (
                         <Text
                           key={file}
@@ -708,33 +763,22 @@ export function TaskBoard({
                   )}
                 </View>
 
-                {task.status === "open" && (
+                {(task.status === "open" || task.linkedPath) && (
                   <View style={{ ...row, justifyContent: "space-between" }}>
                     {canDelegate ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`人工确认委派任务 ${task.taskId}`}
-                        onPress={() => setDelegating(task)}
-                        style={({ pressed }) => ({
-                          ...row,
-                          paddingHorizontal: 10,
-                          paddingVertical: 7,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: c.border,
-                          backgroundColor: pressed ? c.surface2 : c.surface0,
-                        })}
-                      >
-                        <Icon name="Bot" size={15} color={c.foreground} />
-                        <Text style={{ fontSize: small, color: c.foreground }}>
-                          人工委派给 Agent…
-                        </Text>
-                      </Pressable>
-                    ) : (
+                      action("人工委派给 Agent…", "Bot", () => setDelegating(task),
+                        false, `人工确认委派任务 ${task.taskId}`)
+                    ) : task.status === "open" && (
                       <Text style={muted}>
                         项目未开启“调度 Paseo Agent”权限，无法委派
                       </Text>
                     )}
+                    <View style={row}>
+                      {task.status === "open" &&
+                        action("关闭任务", "CircleCheck", () => confirmAction(task, false))}
+                      {!!task.linkedPath &&
+                        action(cleanupLabel(task), "Trash2", () => confirmAction(task, true))}
+                    </View>
                   </View>
                 )}
               </View>
@@ -742,6 +786,59 @@ export function TaskBoard({
           })}
         </View>
       )}
+
+      <Modal
+        title={closing?.cleanup ? cleanupLabel(closing.task) : "关闭任务"}
+        open={!!closing}
+        onOpenChange={(open) => {
+          if (!open && !closeMutation.isPending) setClosing(null);
+        }}
+      >
+        <Modal.Content scrollable>
+          {closing && (
+            <View style={{ gap: 12 }}>
+              <Text style={muted}>
+                {projectById.get(closing.task.projectId)?.name ?? closing.task.projectId}
+                {" · "}{closing.task.taskId}
+              </Text>
+              <Text style={{ ...normal, fontWeight: "600" }}>{closing.task.goal}</Text>
+              {closing.task.status === "open" && (
+                <Text style={normal}>关闭后将释放写租约，任务无法恢复。</Text>
+              )}
+              {closing.cleanup && (
+                <>
+                  <Text style={normal}>将移除以下 Git 工作树，保留分支和任务记录。</Text>
+                  <Text selectable style={{ ...normal, fontSize: codeSize }}>
+                    {closing.task.linkedPath}
+                  </Text>
+                </>
+              )}
+              {(missingPermission || closeMutation.isError) && (
+                <Text style={{ ...muted, color: c.statusDanger }}>
+                  {missingPermission
+                    ? "清理需要项目的 Git 读取、Git 写入和文件删除权限。"
+                    : closeMutation.error?.message || "操作失败，请刷新后重试"}
+                </Text>
+              )}
+              <View style={{ ...row, justifyContent: "flex-end" }}>
+                {action("取消", "X", () => setClosing(null), closeMutation.isPending)}
+                {action(
+                  closeMutation.isPending ? "处理中..." :
+                    closing.cleanup ? cleanupLabel(closing.task) : "确认关闭",
+                  closing.cleanup ? "Trash2" : "CircleCheck",
+                  () => {
+                    const { projectId, taskId, workspaceId, updatedAt, status } = closing.task;
+                    closeMutation.mutate({
+                      projectId, taskId, workspaceId, updatedAt, status, cleanup: closing.cleanup,
+                    });
+                  },
+                  closeMutation.isPending || missingPermission,
+                )}
+              </View>
+            </View>
+          )}
+        </Modal.Content>
+      </Modal>
 
       <Modal
         title="人工确认委派给 Agent"

@@ -10,7 +10,7 @@ import type { Register } from "../src/server/mcp-server";
 import { Denied, Sandbox } from "../src/server/sandbox";
 import { Tasks } from "../src/server/tasks";
 import { workspaceId } from "../src/server/workspaces";
-import { configSchema } from "../src/shared/types";
+import { closeTask, configSchema, taskBoard } from "../src/shared/types";
 
 function setup(t: TestContext) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tasks-")));
@@ -46,6 +46,101 @@ function setup(t: TestContext) {
   const file = path.join(box.dataDir, "tasks.json");
   return { box, tasks, call, create, root, other, file, dir, config };
 }
+
+function setupLinked(t: TestContext) {
+  const base = setup(t);
+  const { dir, root, config, create } = base;
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd: root, encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" },
+  }).trim();
+  git("init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(root, ".gitignore"), "*.local\n", "utf8");
+  git("add", ".gitignore");
+  git("-c", "user.name=Example", "-c", "user.email=test@example.com", "commit", "-qm", "base");
+  const linked = path.join(dir, "linked worktree");
+  git("worktree", "add", "-q", "-b", "feature", linked);
+  const permissions = config.projects[0].permissions;
+  permissions.gitWrite = permissions.fsDelete = true;
+  const id = workspaceId("p", root, linked);
+  const { projectId, taskId, updatedAt, status } = create("关联工作树", id);
+  const input = closeTask.input.parse({ projectId, taskId, updatedAt, status, workspaceId: id, cleanup: true });
+  return { ...base, linked, input, git, permissions };
+}
+
+test("面板关闭并清理只移除关联工作树，保留分支和授权历史", async (t) => {
+  const { tasks, box, input, linked, root, git, permissions, create } = setupLinked(t);
+  tasks.claim("p", linked, input.taskId);
+  assert.equal(taskBoard.output.parse(tasks.panelBoard())[0].linkedPath, linked);
+  const pending = tasks.closeFromPanel(input);
+  assert.throws(() => create("并发创建", input.workspaceId), /清理/);
+  await assert.rejects(tasks.closeFromPanel(input), /写入或验证/);
+  assert.deepEqual(await pending, { cleaned: true });
+  assert.ok(!fs.existsSync(linked));
+  assert.ok(fs.existsSync(root));
+  assert.equal(git("rev-parse", "feature"), git("rev-parse", "HEAD"));
+  const [closed] = taskBoard.output.parse(new Tasks(box).panelBoard());
+  assert.equal(closed.status, "closed");
+  assert.equal(closed.leaseUntil, 0);
+  assert.equal(closed.workspaceCleaned, true);
+  assert.equal(closed.linkedPath, undefined);
+  await assert.rejects(tasks.closeFromPanel(input), Denied);
+  permissions.allowWorktreeAccess = false;
+  assert.deepEqual(tasks.panelBoard(), []);
+});
+
+test("面板可仅关闭再清理；拒绝误删主工作区、共享工作树和过期请求", async (t) => {
+  const { tasks, root, create, linked, input, call } = setupLinked(t);
+  const main = create("主工作区", workspaceId("p", root, root));
+  await assert.rejects(tasks.closeFromPanel({ ...main, cleanup: true }), /主工作区/);
+  assert.equal(taskBoard.output.parse(tasks.panelBoard())[0].linkedPath, undefined);
+  await assert.rejects(tasks.closeFromPanel({ ...input, updatedAt: 0 }), /重新确认/);
+  const other = create("共用", input.workspaceId);
+  await assert.rejects(tasks.closeFromPanel(input), /其他进行中的任务/);
+  await tasks.closeFromPanel({ ...input, cleanup: false });
+  assert.ok(fs.existsSync(linked));
+  call("task_close", { taskId: other.taskId });
+  const closed = tasks.board().find(t => t.taskId === input.taskId)!;
+  await tasks.closeFromPanel({ ...closed, cleanup: true });
+  assert.equal(tasks.board().filter(t => t.workspaceCleaned).length, 2);
+});
+
+test("面板清理与巡检一致，拒绝后台检查和未合入主工作树的提交", async (t) => {
+  const { tasks, input, linked, git } = setupLinked(t);
+  await assert.rejects(tasks.closeFromPanel(input, root => root === linked), /运行中的检查/);
+  git("-C", linked, "-c", "user.name=Example", "-c", "user.email=test@example.com",
+    "commit", "-qm", "work", "--allow-empty");
+  await assert.rejects(tasks.closeFromPanel(input), /尚未包含的提交/);
+  assert.equal(tasks.board()[0].status, "open");
+  assert.ok(fs.existsSync(linked));
+});
+
+test("清理遇到撤权、事务、锁定、忽略文件或未提交修改时保留任务和目录", async (t) => {
+  const { tasks, input, linked, permissions, git } = setupLinked(t);
+  const run = () => tasks.closeFromPanel(input);
+  for (const key of ["gitRead", "gitWrite", "fsDelete", "allowWorktreeAccess"] as const) {
+    permissions[key] = false;
+    await assert.rejects(run(), Denied);
+    permissions[key] = true;
+  }
+  const release = tasks.holdLease("p", linked);
+  await assert.rejects(run(), /验证/);
+  release();
+  git("worktree", "lock", linked);
+  await assert.rejects(run(), /锁定/);
+  git("worktree", "unlock", linked);
+  git("-C", linked, "update-index", "--assume-unchanged", ".gitignore");
+  await assert.rejects(run(), /跳过检查/);
+  git("-C", linked, "update-index", "--no-assume-unchanged", ".gitignore");
+  fs.writeFileSync(path.join(linked, "example.local"), "example", "utf8");
+  await assert.rejects(run(), /被忽略/);
+  fs.renameSync(path.join(linked, "example.local"), path.join(linked, "file"));
+  await assert.rejects(run(), /未跟踪/);
+  git("-C", linked, "add", "file");
+  await assert.rejects(run(), /未提交/);
+  assert.equal(tasks.board()[0].status, "open");
+  assert.equal(fs.readFileSync(path.join(linked, "file"), "utf8"), "example");
+});
 
 test("检查回执区分运行中、失败和已回滚写入", (t) => {
   const { tasks, create } = setup(t);

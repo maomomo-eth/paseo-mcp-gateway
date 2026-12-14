@@ -207,6 +207,30 @@ async function runWorkspaceGit(
   return stdout;
 }
 
+type Repository = { cwd: string; gitDir: string };
+
+function readMainHead(main: Workspace) {
+  return runWorkspaceGit(main.rootPath, main.gitDir, ["rev-parse", "--verify", "HEAD"])
+    .then(out => out.trim(), () => null);
+}
+
+// 使用巡检的 Git 安全检查；任务和写入锁由关闭操作单独核验。
+export async function cleanupBlocker(
+  box: Sandbox, projectId: string, workspaceId: string, target: Repository,
+) {
+  const main = box.gitRepository(projectId, "gitRead");
+  const head = await readMainHead({ rootPath: main.cwd, gitDir: main.gitDir });
+  const { blockers } = await box.inWorkspace(projectId, workspaceId, () =>
+    inspectLocalState(box, projectId, {
+      workspaceId, rootPath: target.cwd, gitDir: target.gitDir, main: false,
+    }, head));
+  return [...blockers].map(key => blockerNotes[key]).join("；");
+}
+
+export async function removeLinkedWorktree(main: Repository, target: string) {
+  await runWorkspaceGit(main.cwd, main.gitDir, ["worktree", "remove", "--", target]);
+}
+
 function parseHunkRanges(diffText: string): Map<string, LineRange[]> {
   const map = new Map<string, LineRange[]>();
   let currentFile: string | undefined;
@@ -711,10 +735,7 @@ export async function inspectWorktreeLifecycle(
   const main = all.find(wt => wt.main);
   const requested = options.workspaceIds && new Set(options.workspaceIds);
   const selected = requested ? all.filter(wt => requested.has(wt.workspaceId)) : all;
-  const mainHead = main
-    ? await runWorkspaceGit(main.rootPath, main.gitDir, ["rev-parse", "--verify", "HEAD"])
-        .then(out => out.trim(), () => null)
-    : null;
+  const mainHead = main ? await readMainHead(main) : null;
   const inspected = [];
   for (const wt of selected) {
     const state = await box.inWorkspace(projectId, wt.main ? undefined : wt.workspaceId,
