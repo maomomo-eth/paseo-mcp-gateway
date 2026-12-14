@@ -1,6 +1,6 @@
 # Paseo MCP Gateway
 
-通过 HTTPS 和 OAuth 将选定目录、Git 仓库和 Paseo 任务连接到 Gemini 网页版。仅提供 OAuth MCP 入口，默认由 HTTPS 反代转发至 `127.0.0.1:6769/mcp`。初始项目列表为空，新项目的权限均关闭。
+通过 HTTPS 与 OAuth MCP 将授权项目、Git 工作树、批量编辑、Docker 隔离验证与 Paseo 任务安全接入 Gemini 网页版，并内置 GOST Relay 与 Cloudflared 隧道托管、配置备份和调用审计。仅提供 OAuth MCP 入口，默认由同机 HTTPS 反代或托管隧道转发至 `127.0.0.1:6769/mcp`。初始项目列表为空，新项目权限默认关闭，且默认开启网页优先模式。
 
 ## 本地构建与测试
 
@@ -189,3 +189,7 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 - Git 权限独立于文件权限。项目根目录必须有独立的 `.git` 目录，关联工作树需通过双向核验。分支切换会修改工作区，推送可能包含历史中的敏感数据。拒绝规则不能清洗提交历史，也不能隔离本地 Git 配置或过滤器。
 - Agent 调度是独立的高权限委托，不是受文件工具限制的进程沙箱。真实模型的读写、命令和联网权限取决于 Provider 与宿主策略。仅向可信客户端开放，优先使用隔离环境。撤销授权不会中止已经提交给宿主的工作。
 - 参考 [Paseo 插件接口](https://paseo.sh/docs/plugins/reference) 和 [Gemini 网页版自定义应用说明](https://support.google.com/gemini/answer/17209137?hl=en)。
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](./LICENSE) 开源。
