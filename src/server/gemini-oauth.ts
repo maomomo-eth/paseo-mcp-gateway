@@ -1,4 +1,5 @@
 import express, { type RequestHandler, type Response } from "express";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type {
   OAuthClientInformationFull as Client,
@@ -27,6 +28,22 @@ import {
   type Store,
 } from "./config-store";
 import { favicon, iconPng } from "./gateway-icon";
+
+export type AuthFailureReason =
+  | "token_missing"
+  | "token_expired"
+  | "token_revoked"
+  | "token_rotated"
+  | "session_mismatch"
+  | "token_invalid";
+
+export type SessionChangeReason = "revoked" | "rotated";
+
+export interface AuthDiagnostics {
+  total401: number;
+  byReason: Record<AuthFailureReason, number>;
+  last?: { reason: AuthFailureReason; at: string };
+}
 
 type Grant = {
   clientId: string;
@@ -57,12 +74,70 @@ export class GeminiOAuth implements OAuthServerProvider {
   private codes = new Map<string, Grant>();
   private pairing?: { code: string; expiresAt: number };
   private resource: URL;
+  private readonly activeRes = new AsyncLocalStorage<Response>();
+  // 仅保留脱敏后的失效令牌摘要与原因，绝不保存原始令牌、Cookie 或授权头。
+  private invalidatedTokens = new Map<string, "token_revoked" | "token_rotated">();
+  private authStats: AuthDiagnostics = {
+    total401: 0,
+    byReason: {
+      token_missing: 0,
+      token_expired: 0,
+      token_revoked: 0,
+      token_rotated: 0,
+      session_mismatch: 0,
+      token_invalid: 0,
+    },
+  };
   constructor(
     readonly origin: string,
     private readonly store: Store,
-    private readonly onSessionChange?: (previousAccessHash?: string) => void,
+    private readonly onSessionChange?: (
+      previousAccessHash: string | undefined,
+      reason: SessionChangeReason,
+      previousClientId?: string,
+    ) => void,
+    private readonly onAuthFailure?: (reason: AuthFailureReason) => void,
   ) {
     this.resource = new URL("/mcp", origin);
+  }
+  private rememberInvalidated(
+    accessHash: string | undefined,
+    reason: "token_revoked" | "token_rotated",
+  ) {
+    if (!accessHash) return;
+    if (this.invalidatedTokens.size >= 32) {
+      const oldest = this.invalidatedTokens.keys().next().value;
+      if (oldest) this.invalidatedTokens.delete(oldest);
+    }
+    this.invalidatedTokens.set(accessHash, reason);
+  }
+  private recordAuthFailure(reason: AuthFailureReason) {
+    this.authStats.total401 += 1;
+    this.authStats.byReason[reason] += 1;
+    this.authStats.last = { reason, at: new Date().toISOString() };
+    this.onAuthFailure?.(reason);
+  }
+  diagnostics(): AuthDiagnostics {
+    return {
+      total401: this.authStats.total401,
+      byReason: { ...this.authStats.byReason },
+      ...(this.authStats.last ? { last: { ...this.authStats.last } } : {}),
+    };
+  }
+  classifyAccessFailure(access?: string): AuthFailureReason {
+    if (!access) return "token_missing";
+    const hashed = digest(access);
+    const s = this.store.getSession();
+    if (!s) {
+      return this.invalidatedTokens.get(hashed) ?? "session_mismatch";
+    }
+    if (!sameHash(s.accessHash, hashed)) {
+      return this.invalidatedTokens.get(hashed) ?? "session_mismatch";
+    }
+    if (s.expiresAt <= now()) {
+      return "token_expired";
+    }
+    return "token_invalid";
   }
   restoreClient() {
     const session = this.store.getSession();
@@ -73,10 +148,13 @@ export class GeminiOAuth implements OAuthServerProvider {
     return this.pairing;
   }
   revoke() {
-    const prev = this.store.getSession()?.accessHash;
+    const prevSession = this.store.getSession();
+    const prev = prevSession?.accessHash;
+    const prevClientId = prevSession?.client.client_id;
+    this.rememberInvalidated(prev, "token_revoked");
     this.store.saveSession();
     this.clearPending();
-    if (prev) this.onSessionChange?.(prev);
+    if (prev) this.onSessionChange?.(prev, "revoked", prevClientId);
   }
   clearPending() {
     this.pairing = undefined;
@@ -246,9 +324,13 @@ export class GeminiOAuth implements OAuthServerProvider {
     if (grant.params.redirectUri !== redirectUri)
       throw new InvalidGrantError("Invalid redirect URI");
     this.codes.delete(code);
-    return this.issue(client, now() + 30 * 86400);
+    return this.issue(client, now() + 30 * 86400, "revoked");
   }
-  private issue(client: Client, refreshUntil: number) {
+  private issue(
+    client: Client,
+    refreshUntil: number,
+    reason: SessionChangeReason = "rotated",
+  ) {
     const t = now();
     const secretUntil =
       client.client_secret_expires_at && client.client_secret_expires_at > 0
@@ -259,7 +341,13 @@ export class GeminiOAuth implements OAuthServerProvider {
     const access = token(),
       refresh = token();
     const expiresAt = Math.min(t + 3600, limit);
-    const prev = this.store.getSession()?.accessHash;
+    const prevSession = this.store.getSession();
+    const prev = prevSession?.accessHash;
+    const prevClientId = prevSession?.client.client_id;
+    this.rememberInvalidated(
+      prev,
+      reason === "revoked" ? "token_revoked" : "token_rotated",
+    );
     this.store.saveSession({
       origin: this.origin,
       port: this.store.config.server.proxyPort,
@@ -277,7 +365,7 @@ export class GeminiOAuth implements OAuthServerProvider {
       expiresAt,
       refreshUntil,
     });
-    if (prev) this.onSessionChange?.(prev);
+    if (prev) this.onSessionChange?.(prev, reason, prevClientId);
     return {
       access_token: access,
       refresh_token: refresh,
@@ -301,12 +389,19 @@ export class GeminiOAuth implements OAuthServerProvider {
       s.refreshUntil <= now()
     )
       throw new InvalidGrantError("Invalid refresh token");
-    return this.issue(client, s.refreshUntil);
+    return this.issue(client, s.refreshUntil, "rotated");
   }
   async verifyAccessToken(access: string) {
     const s = this.store.getSession();
-    if (!s || !sameHash(s.accessHash, digest(access)) || s.expiresAt <= now())
-      throw new InvalidTokenError("Invalid token");
+    if (!s || !sameHash(s.accessHash, digest(access)) || s.expiresAt <= now()) {
+      const reason = this.classifyAccessFailure(access);
+      this.recordAuthFailure(reason);
+      const res = this.activeRes.getStore();
+      if (res && !res.headersSent) {
+        res.set("X-Gateway-Auth-Reason", reason);
+      }
+      throw new InvalidTokenError(`Invalid token (${reason})`);
+    }
     return {
       token: access,
       clientId: s.client.client_id,
@@ -391,6 +486,17 @@ export class GeminiOAuth implements OAuthServerProvider {
     );
     app.all(
       "/mcp",
+      (req, res, next) => {
+        const authHeader = req.headers.authorization;
+        if (
+          typeof authHeader !== "string" ||
+          !/^Bearer\s+\S+$/i.test(authHeader.trim())
+        ) {
+          this.recordAuthFailure("token_missing");
+          res.set("X-Gateway-Auth-Reason", "token_missing");
+        }
+        this.activeRes.run(res, () => next());
+      },
       requireBearerAuth({
         verifier: this,
         expectedResource: this.resource,
@@ -400,10 +506,16 @@ export class GeminiOAuth implements OAuthServerProvider {
       }),
       express.json({ limit: "5mb", inflate: false }),
       async (req, res, next) => {
+        const current = this.store.getSession();
         if (
           !req.auth ||
-          !sameHash(this.store.getSession()?.accessHash, digest(req.auth.token))
+          !current ||
+          !sameHash(current.accessHash, digest(req.auth.token)) ||
+          current.expiresAt <= now()
         ) {
+          const reason = this.classifyAccessFailure(req.auth?.token);
+          this.recordAuthFailure(reason);
+          res.set("X-Gateway-Auth-Reason", reason);
           res.sendStatus(401);
           return;
         }

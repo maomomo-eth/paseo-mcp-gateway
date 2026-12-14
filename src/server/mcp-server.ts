@@ -44,9 +44,15 @@ import {
 import { fsTools } from "./tools/fs-tools";
 import { gitTools } from "./tools/git-tools";
 import { contextTools } from "./tools/context-tools";
+import { SnapshotStore } from "./snapshot-store";
 import { batchTools } from "./tools/batch-tools";
-import { Tasks } from "./tasks";
-import { Checks } from "./checks";
+import { AGENT_CALL_TOOLS, Tasks } from "./tasks";
+import { Checks, type ChecksOptions } from "./checks";
+import { GatewayMetrics } from "./metrics";
+import {
+  analyzeWorktreeConflicts,
+  inspectWorktreeLifecycle,
+} from "./workspaces";
 
 export type Register = <S extends z.ZodRawShape>(
   name: string,
@@ -60,7 +66,16 @@ type TrackRequest = (
   signal: AbortSignal,
 ) => { signal: AbortSignal; cleanup: () => void };
 
-function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, checks: Checks) {
+function catalog(
+  box: Sandbox,
+  bridge: Bridge,
+  audit: Audit,
+  tasks: Tasks,
+  checks: Checks,
+  metrics: GatewayMetrics,
+  snapshotStore: SnapshotStore,
+  currentSubjectKey: () => string | undefined,
+) {
   const writers = new Set<string>();
   const allowed = (name: string) =>
     !box.config().webFirst ||
@@ -98,6 +113,9 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
       "git_log",
       "git_status",
       "git_worktree_list",
+      "worktree_conflict_predict",
+      "worktree_lifecycle",
+      "gateway_metrics",
       "paseo_list_providers",
       "paseo_list_workspaces",
       "paseo_list_agents",
@@ -131,17 +149,38 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
         projectId: string; workspaceId?: string; taskId?: string;
       };
       const target = tasks.resolve(projectId, taskId, workspaceId);
+      if (target) Object.assign(args.data, { workspaceId: target });
       return box.inWorkspace(projectId, target, async () => {
         if (readOnlyHint || name === "check_cancel") return run();
         const root = box.workspaceRoot(projectId);
-        if (writers.has(root)) throw new Denied("工作区正在写入，请稍后重试");
-        tasks.claim(projectId, root, taskId);
+        if (writers.has(root)) {
+          metrics.recordConcurrencyRejection(true);
+          throw new Denied("工作区正在写入，请稍后重试");
+        }
+        try {
+          tasks.claim(projectId, root, taskId);
+        } catch (err) {
+          if (err instanceof Denied && /写租约|后台验证事务/.test(err.message)) {
+            metrics.recordConcurrencyRejection(true);
+          }
+          throw err;
+        }
         writers.add(root);
-        const release = () => writers.delete(root);
+        let releaseLease: (() => void) | undefined;
+        const release = () => {
+          writers.delete(root);
+          releaseLease?.();
+          releaseLease = undefined;
+        };
         let pending: Promise<unknown> | undefined;
         try {
           const result = await run();
-          if (name === "apply_and_verify") pending = checks.pendingApply(result);
+          if (name === "apply_and_verify") {
+            pending = checks.pendingApply(result);
+            if (pending) {
+              releaseLease = tasks.holdLease(projectId, root, taskId);
+            }
+          }
           return result;
         } finally {
           // 后台验证仍可能回滚，直到事务结束才允许下一次写入。
@@ -152,12 +191,42 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
     });
   };
   fsTools(add, box);
-  batchTools(add, box);
+  batchTools(add, box, { snapshots: snapshotStore, getSubjectKey: currentSubjectKey });
   tasks.register(add);
   checks.register(add);
   gitTools(add, box);
-  contextTools(add, box, (name, input, signal) =>
-    actions.get(name)!(input, signal),
+  add(
+    "worktree_conflict_predict",
+    "只读预测多工作树及跨任务间的潜在与已确认冲突（不执行实际合并）",
+    {
+      projectId: idSchema,
+      workspaceIds: z.array(idSchema).max(20).optional(),
+    },
+    ({ projectId, workspaceIds }) =>
+      analyzeWorktreeConflicts(box, projectId, tasks, workspaceIds),
+  );
+  add(
+    "worktree_lifecycle",
+    "只读展示工作树绑定任务、最后活动时间、未提交修改和人工清理建议",
+    { projectId: idSchema },
+    ({ projectId }) => inspectWorktreeLifecycle(box, projectId, tasks),
+  );
+  add(
+    "gateway_metrics",
+    "获取网关脱敏运行统计元数据（调用次数、字节数、快照命中率、冲突与回滚计数等）",
+    {},
+    () => metrics.snapshot(tasks.completionStats()),
+  );
+  contextTools(
+    add,
+    box,
+    (name, input, signal) => actions.get(name)!(input, signal),
+    {
+      tasks,
+      snapshotStore,
+      metrics,
+      subjectKey: currentSubjectKey,
+    },
   );
   agentTools(add, bridge);
   return (track: TrackRequest) => {
@@ -198,12 +267,15 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
             : undefined);
         let error: string | undefined;
         let result: unknown;
+        let responseBytes = 0;
+        const requestBytes = Buffer.byteLength(JSON.stringify(args), "utf8");
         try {
           if (!action) throw new Denied("未知工具");
           result = await action(args, tracked.signal);
           const text = JSON.stringify(result);
           if (text.length > 512000)
             throw new Denied("返回内容过大，请缩小范围");
+          responseBytes = Buffer.byteLength(text, "utf8");
           return { content: [{ type: "text", text }] };
         } catch (e) {
           error =
@@ -212,22 +284,102 @@ function catalog(box: Sandbox, bridge: Bridge, audit: Audit, tasks: Tasks, check
               : e instanceof z.ZodError
                 ? "参数无效：" + e.issues[0]?.path.join(".")
                 : "执行失败，请检查路径、文件编码、仓库或 Provider 状态";
+          if (e instanceof Denied) {
+            if (/并发|已有检查正在运行/.test(e.message)) {
+              metrics.recordConcurrencyRejection(false);
+            } else if (/哈希|expectedHash|已变化|冲突/.test(e.message)) {
+              metrics.recordWriteConflict();
+            }
+          }
+          responseBytes = Buffer.byteLength(error, "utf8");
           return { isError: true, content: [{ type: "text", text: error }] };
         } finally {
           tracked.cleanup();
-          if (typeof args.taskId === "string" && action && !params.name.startsWith("task_")) {
-            const taskId = args.taskId;
-            const record = (ok: boolean, value?: unknown) => {
-              try {
-                tasks.record(taskId, params.name, args, ok, value);
-              } catch {
-                // 统计落盘失败不能让已完成的写入被客户端重试。
-                error ??= "任务统计保存失败";
+          metrics.recordCall(requestBytes, responseBytes);
+          const pending =
+            params.name === "apply_and_verify"
+              ? checks.pendingApply(result)
+              : undefined;
+          if (!error) {
+            if (params.name === "fs_read_file") {
+              metrics.recordFileReads(1);
+            } else if (
+              params.name === "fs_read_batch" &&
+              result &&
+              typeof result === "object" &&
+              "files" in result &&
+              Array.isArray((result as { files: unknown[] }).files)
+            ) {
+              metrics.recordFileReads(
+                (result as { files: Array<{ sha256?: string }> }).files.filter(
+                  (f) => !!f?.sha256,
+                ).length,
+              );
+            }
+            if (AGENT_CALL_TOOLS.has(params.name)) {
+              metrics.recordAgentCall();
+            }
+            const rec =
+              result && typeof result === "object"
+                ? (result as {
+                    deduplicated?: boolean;
+                    status?: string;
+                    apply?: { rolledBack?: boolean };
+                  })
+                : undefined;
+            if (rec?.deduplicated) {
+              metrics.recordIdempotentHit();
+            }
+            if (!pending) {
+              if (params.name === "apply_and_verify" && !rec?.deduplicated && rec?.apply?.rolledBack) {
+                metrics.recordAutoRollback();
               }
-            };
-            const pending = params.name === "apply_and_verify" && checks.pendingApply(result);
-            if (pending) void pending.then(value => record(true, value), () => record(false));
-            else record(!error, result);
+              const isWriteTool = [
+                "fs_write_file",
+                "fs_edit_file",
+                "fs_delete_file",
+                "fs_move_file",
+                "fs_batch_edit",
+                "apply_patch",
+              ].includes(params.name);
+              const isPassedApply =
+                params.name === "apply_and_verify" &&
+                !rec?.deduplicated &&
+                !rec?.apply?.rolledBack &&
+                rec?.status === "passed";
+              if ((isWriteTool && !args.dryRun) || isPassedApply) {
+                metrics.recordFileWrites(1);
+              }
+            }
+          }
+          const taskId =
+            typeof args.taskId === "string" && action && !params.name.startsWith("task_")
+              ? args.taskId
+              : undefined;
+          const record = (ok: boolean, value?: unknown) => {
+            if (!taskId) return;
+            try {
+              tasks.record(taskId, params.name, args, ok, value);
+            } catch {
+              // 统计落盘失败不能让已完成的写入被客户端重试。
+              error ??= "任务统计保存失败";
+            }
+          };
+          if (pending) {
+            void pending.then(
+              (value) => {
+                const rec = value as
+                  | { status?: string; apply?: { rolledBack?: boolean } }
+                  | undefined;
+                if (rec?.apply?.rolledBack) metrics.recordAutoRollback();
+                const passed = rec?.status === "passed";
+                if (passed && !rec?.apply?.rolledBack) metrics.recordFileWrites(1);
+                record(passed, value);
+              },
+              () => record(false),
+            );
+          } else {
+            record(!error, result);
           }
           const summary = Object.keys(args)
             .filter((k) => /^[a-zA-Z]{1,24}$/.test(k))
@@ -253,12 +405,17 @@ type Cancel = (reason?: string, closeServer?: boolean, notifySdk?: boolean) => v
 export type GatewayOptions = {
   cloudflared?: CloudflaredOptions;
   installer?: Partial<InstallCloudflaredOptions>;
+  snapshotStore?: SnapshotStore;
+  leaseMs?: number;
+  checks?: ChecksOptions;
 };
 export class Gateway {
   readonly tasks: Tasks;
   readonly checks: Checks;
   readonly bridge: Bridge;
   readonly audit: Audit;
+  readonly metrics: GatewayMetrics;
+  readonly snapshotStore: SnapshotStore;
   readonly relay: GostRelay;
   readonly cloudflared: CloudflaredTunnel;
   private readonly installerOpts: Partial<InstallCloudflaredOptions>;
@@ -275,7 +432,16 @@ export class Gateway {
   private pending = Promise.resolve();
   private stopped = false;
   private error?: string;
+  private revocationEpoch = 0;
   private currentSessionKey() {
+    if (this.stopped || !this.oauth) return undefined;
+    const session = this.store.getSession();
+    return session && session.expiresAt > Math.floor(Date.now() / 1000)
+      ? `${this.oauth.origin}:${session.client.client_id}:${this.revocationEpoch}`
+      : undefined;
+  }
+  // 高危 Agent 创建前仍按 accessHash 核验令牌未轮换，保持严格撤权与既有测试兼容。
+  private currentAccessSessionKey() {
     if (this.stopped || !this.oauth) return undefined;
     const session = this.store.getSession();
     return session && session.expiresAt > Math.floor(Date.now() / 1000)
@@ -300,11 +466,17 @@ export class Gateway {
     sessionKey: string,
     requestId: string | number,
     reason = "cancelled",
-  ) {
+  ): boolean {
     const key = this.cancelKey(sessionKey, requestId);
-    // 不同聊天可以共享授权并独立分配 ID。跨请求取消必须唯一命中。
+    // 不同聊天可以共享授权并独立分配 ID。跨请求取消必须唯一命中，歧义取消严禁误杀。
     const group = this.inflight.get(key);
-    if (group?.size === 1) for (const cancel of group) cancel(reason, false);
+    if (!group || group.size === 0) return false;
+    if (group.size > 1) {
+      this.metrics.recordConcurrencyRejection(false);
+      return false;
+    }
+    for (const cancel of group) cancel(reason, false);
+    return true;
   }
   constructor(
     readonly store: Store,
@@ -313,13 +485,29 @@ export class Gateway {
   ) {
     const box = new Sandbox(() => store.config, store.dir);
     this.audit = new Audit(store.dir);
+    this.metrics = new GatewayMetrics();
+    const getSubjectKey = () => this.currentSessionKey();
+    this.snapshotStore = options.snapshotStore ?? new SnapshotStore({ subjectProvider: getSubjectKey });
     this.relay = new GostRelay(store.dir);
     this.cloudflared = new CloudflaredTunnel(store.dir, options.cloudflared);
     this.installerOpts = options.installer ?? {};
-    this.tasks = new Tasks(box);
-    this.checks = new Checks(box);
-    this.bridge = new Bridge(box, adapter, () => this.currentSessionKey(), this.tasks);
-    this.makeServer = catalog(box, this.bridge, this.audit, this.tasks, this.checks);
+    this.tasks = new Tasks(box, { leaseMs: options.leaseMs });
+    this.checks = new Checks(box, {
+      ...options.checks,
+      snapshotStore: this.snapshotStore,
+      getSubjectKey,
+    });
+    this.bridge = new Bridge(box, adapter, () => this.currentAccessSessionKey(), this.tasks);
+    this.makeServer = catalog(
+      box,
+      this.bridge,
+      this.audit,
+      this.tasks,
+      this.checks,
+      this.metrics,
+      this.snapshotStore,
+      getSubjectKey,
+    );
   }
   async cloudflaredBinaryInfo(): Promise<CloudflaredBinaryInfo> {
     const resolved = resolveCloudflaredBinary(
@@ -437,16 +625,28 @@ export class Gateway {
   private publicApp?: ReturnType<GeminiOAuth["app"]>;
   private prepare(origin: string) {
     const oauth = origin
-      ? new GeminiOAuth(origin, this.store, (prevAccessHash) => {
-          if (prevAccessHash)
-            this.cancelSessionInflight(
-              `${origin}:${prevAccessHash}`,
-              "session_invalidated",
-            );
-        })
+      ? new GeminiOAuth(
+          origin,
+          this.store,
+          (_prevAccessHash, reason, prevClientId) => {
+            if (reason !== "revoked") return;
+            const prevEpoch = this.revocationEpoch;
+            this.revocationEpoch += 1;
+            if (prevClientId) {
+              const prevKey = `${origin}:${prevClientId}:${prevEpoch}`;
+              this.snapshotStore.invalidateBySubject?.(prevKey);
+              this.cancelSessionInflight(prevKey, "session_invalidated");
+            }
+          },
+          (reason) => {
+            this.metrics.recordAuthFailure(reason);
+          },
+        )
       : undefined;
     const app = oauth?.app(async (req, res) => {
       if (this.oauth !== oauth) {
+        this.metrics.recordAuthFailure("session_mismatch");
+        res.set("X-Gateway-Auth-Reason", "session_mismatch");
         res.sendStatus(401);
         return;
       }
@@ -553,6 +753,7 @@ export class Gateway {
         throw e;
       }
       if (this.oauth !== prepared.oauth) {
+        this.revocationEpoch += 1;
         this.oauth?.clearPending();
         this.cancelAllInflight();
         prev?.closeAllConnections();
@@ -561,6 +762,19 @@ export class Gateway {
       this.proxy = proxy;
       this.oauth = prepared.oauth;
       this.publicApp = prepared.app;
+      // 与 WEB2-B 集成预留：项目移除或撤销 runChecks 时通知 Checks 清理队列/检查。
+      const revokeProject = (
+        this.checks as { revokeProject?: (projectId: string) => void }
+      ).revokeProject?.bind(this.checks);
+      if (revokeProject) {
+        const nextById = new Map(next.projects.map((p) => [p.id, p]));
+        for (const prevProject of old.projects) {
+          const updated = nextById.get(prevProject.id);
+          if (!updated || !updated.permissions.runChecks) {
+            revokeProject(prevProject.id);
+          }
+        }
+      }
       if (prev !== proxy || !next.server.enabled || !next.server.gostRelay)
         await this.relay.stop();
       if (prev !== proxy || !next.server.enabled || !next.server.cloudflared)
@@ -736,9 +950,8 @@ export class Gateway {
           const localCancel = batchCancels.get(targetId);
           if (localCancel) {
             localCancel(reason, false, false);
-          } else {
+          } else if (this.cancelInflight(sessionKey, targetId, reason)) {
             cancelledIds.add(targetId);
-            this.cancelInflight(sessionKey, targetId, reason);
           }
         }
       }

@@ -9,16 +9,30 @@ import type { Register } from "./mcp-server";
 import { Denied, existing, Sandbox } from "./sandbox";
 import { parseUnifiedDiff } from "./tools/batch-tools";
 
-const leaseMs = 60_000;
+const defaultLeaseMs = 60_000;
 const maxFiles = 100;
 const maxTasks = 200;
+const maxChecklistItems = 30;
+const maxDependencies = 20;
+const maxRecordedChecks = 100;
 const permissions = [
   "fsRead", "gitRead", "fsWrite", "fsDelete", "gitWrite", "gitPush", "runChecks",
 ] as const;
 const goal = z.string().trim().min(1).max(240);
 const summary = z.string().trim().max(1600);
+const progressSchema = z.string().trim().max(240);
+const itemText = z.string().trim().min(1).max(240);
+const itemList = z.array(itemText).max(maxChecklistItems);
+const dependencyRefSchema = z.strictObject({
+  projectId: idSchema,
+  taskId: idSchema,
+});
+const dependenciesSchema = z.array(dependencyRefSchema).max(maxDependencies);
 const key = { projectId: idSchema, taskId: idSchema };
 const count = z.int().nonnegative();
+const checkStatusEnum = z.enum([
+  "ok", "passed", "failed", "cancelled", "queued", "running", "timed_out",
+]);
 const taskSchema = z.strictObject({
   ...key,
   workspaceId: idSchema.optional(),
@@ -29,16 +43,70 @@ const taskSchema = z.strictObject({
   changedFiles: z.array(z.string().min(1).max(512)).max(maxFiles),
   stats: z.strictObject({ calls: count, failed: count, writes: count }),
   agentCalls: count.default(0),
-  lastCheck: z.enum(["ok", "passed", "failed", "cancelled", "queued", "running", "timed_out"]).optional(),
+  lastCheck: checkStatusEnum.optional(),
+  lastCheckId: z.string().regex(/^chk_[a-zA-Z0-9_-]{8,80}$/).optional(),
+  progress: progressSchema.optional(),
+  completedItems: itemList.optional(),
+  pendingItems: itemList.optional(),
+  blockers: itemList.optional(),
+  nextSteps: itemList.optional(),
+  dependencies: dependenciesSchema.optional(),
+  recordedCheckIds: z.array(z.string().min(1).max(120)).max(maxRecordedChecks).optional(),
   status: z.enum(["open", "closed"]),
   createdAt: count,
   updatedAt: count,
   leaseUntil: count,
 });
-type Task = z.infer<typeof taskSchema>;
+export type Task = z.infer<typeof taskSchema>;
+export type DependencyRef = z.infer<typeof dependencyRefSchema>;
+
+export interface DependencyEvaluation {
+  projectId: string;
+  taskId: string;
+  status: "satisfied" | "open" | "missing" | "unauthorized";
+  goal?: string;
+}
+
+export interface TaskHandoff {
+  goal: string;
+  progress: string;
+  workspaceId: string | null;
+  baseline: string | null;
+  completedItems: string[];
+  latestChangedFiles: string[];
+  lastCheck: Task["lastCheck"] | null;
+  lastCheckId: string | null;
+  pendingItems: string[];
+  blockers: string[];
+  nextSteps: string[];
+  dependencyStatus: "ready" | "blocked" | "unauthorized";
+  dependencies: DependencyEvaluation[];
+}
+
+export interface TasksOptions {
+  leaseMs?: number;
+}
+
+export const AGENT_CALL_TOOLS = new Set([
+  "paseo_spawn_agent",
+  "paseo_send_prompt",
+  "panel_delegate",
+]);
 
 function rootKey(root: string) {
   return createHash("sha256").update(root, "utf8").digest("hex");
+}
+
+function dedupeDeps(deps: DependencyRef[]): DependencyRef[] {
+  const seen = new Set<string>();
+  const out: DependencyRef[] = [];
+  for (const dep of deps) {
+    const k = `${dep.projectId}:${dep.taskId}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(dep);
+  }
+  return out;
 }
 
 // 只提取成功写入的路径，不序列化调用参数、补丁、工具输出或提示词。
@@ -59,6 +127,8 @@ function changedPaths(tool: string, args: Record<string, unknown>): unknown[] {
     case "apply_patch":
       if (Array.isArray(args.operations))
         return args.operations.slice(0, 50).map((op) => op?.path);
+      if (Array.isArray(args.paths))
+        return args.paths.slice(0, 50);
       if (typeof args.patch === "string") {
         try {
           const strip = typeof args.strip === "number" ? args.strip : undefined;
@@ -73,9 +143,16 @@ function changedPaths(tool: string, args: Record<string, unknown>): unknown[] {
 
 export class Tasks {
   private readonly file: string;
+  private readonly leaseMs: number;
   private tasks: Task[] = [];
+  // 记录活跃的后台写入/验证事务，确保后台事务未结束时不会因租约 TTL 到期被抢占。
+  private activeTransactions = new Map<
+    string,
+    Map<string, { taskId?: string; projectId: string }>
+  >();
 
-  constructor(private readonly box: Sandbox) {
+  constructor(private readonly box: Sandbox, options: TasksOptions = {}) {
+    this.leaseMs = options.leaseMs ?? defaultLeaseMs;
     this.file = path.join(box.dataDir, "tasks.json");
     const stat = existing(this.file);
     if (!stat) return;
@@ -101,6 +178,11 @@ export class Tasks {
     this.tasks = next;
   }
 
+  private hasProjectPermission(projectId: string): boolean {
+    const project = this.box.config().projects.find((p) => p.id === projectId);
+    return !!permissions.find((p) => project?.permissions[p]);
+  }
+
   private scope<T>(
     projectId: string,
     workspaceId: string | undefined,
@@ -123,6 +205,10 @@ export class Tasks {
     return task;
   }
 
+  getTask(projectId: string, taskId: string) {
+    return this.view(this.open(projectId, taskId));
+  }
+
   resolve(projectId: string, taskId?: string, workspaceId?: string): string | undefined {
     if (taskId === undefined) return workspaceId;
     const task = this.open(projectId, taskId);
@@ -131,17 +217,159 @@ export class Tasks {
     return task.workspaceId;
   }
 
+  hasActiveTransaction(root: string): boolean {
+    const holds = this.activeTransactions.get(rootKey(root));
+    return !!holds && holds.size > 0;
+  }
+
+  // 为后台验证事务锁定写租约，事务结束前不得因 leaseUntil 到期而放行其他写入。
+  holdLease(projectId: string, root: string, taskId?: string): () => void {
+    const hash = rootKey(root);
+    const token = randomUUID();
+    const holds = this.activeTransactions.get(hash) ?? new Map();
+    holds.set(token, { projectId, taskId });
+    this.activeTransactions.set(hash, holds);
+    return () => {
+      const current = this.activeTransactions.get(hash);
+      if (current) {
+        current.delete(token);
+        if (current.size === 0) this.activeTransactions.delete(hash);
+      }
+      if (taskId) {
+        const task = this.tasks.find(
+          (t) => t.taskId === taskId && t.projectId === projectId && t.status === "open",
+        );
+        if (task && task.rootKey === hash) {
+          this.save({ ...task, leaseUntil: Date.now() + this.leaseMs });
+        }
+      }
+    };
+  }
+
   claim(projectId: string, root: string, taskId?: string): void {
     const task = taskId === undefined ? undefined : this.open(projectId, taskId);
     const hash = rootKey(root);
     if (task && task.rootKey !== hash) throw new Denied("任务与写入目录不匹配");
+    const activeHolds = this.activeTransactions.get(hash);
+    if (activeHolds && activeHolds.size > 0) {
+      throw new Denied("工作区后台验证事务尚未结束，暂不允许其他写入");
+    }
     const now = Date.now();
     if (this.tasks.some((t) =>
       t.rootKey === hash && t.status === "open" &&
       t.leaseUntil > now && t.taskId !== taskId
     )) throw new Denied("工作区已有其他任务的写租约");
     // 匿名请求仅检查任务租约，执行中的并发写由调用方互斥。
-    if (task) this.save({ ...task, leaseUntil: now + leaseMs });
+    if (task) this.save({ ...task, leaseUntil: now + this.leaseMs });
+  }
+
+  private validateDependencies(
+    selfTaskId: string | undefined,
+    deps: DependencyRef[],
+  ): DependencyRef[] {
+    const unique = dedupeDeps(deps);
+    for (const dep of unique) {
+      if (selfTaskId && dep.taskId === selfTaskId) {
+        throw new Denied("任务不能依赖自身");
+      }
+      if (!this.hasProjectPermission(dep.projectId)) {
+        throw new Denied("依赖任务所属项目不存在或未授权");
+      }
+      const target = this.tasks.find(
+        (t) => t.taskId === dep.taskId && t.projectId === dep.projectId,
+      );
+      if (!target) {
+        throw new Denied("依赖任务不存在");
+      }
+    }
+    if (selfTaskId) {
+      // DFS 循环依赖检测
+      const visited = new Set<string>();
+      const stack = unique.map((d) => `${d.projectId}:${d.taskId}`);
+      const selfKey = `${this.tasks.find((t) => t.taskId === selfTaskId)?.projectId ?? ""}:${selfTaskId}`;
+      while (stack.length > 0) {
+        const currentKey = stack.pop()!;
+        if (currentKey === selfKey) {
+          throw new Denied("检测到循环任务依赖");
+        }
+        if (visited.has(currentKey)) continue;
+        visited.add(currentKey);
+        const sep = currentKey.indexOf(":");
+        const pId = currentKey.slice(0, sep);
+        const tId = currentKey.slice(sep + 1);
+        const node = this.tasks.find((t) => t.projectId === pId && t.taskId === tId);
+        if (node?.dependencies) {
+          for (const nextDep of node.dependencies) {
+            stack.push(`${nextDep.projectId}:${nextDep.taskId}`);
+          }
+        }
+      }
+    }
+    return unique;
+  }
+
+  private evaluateDependencies(task: Task): {
+    status: TaskHandoff["dependencyStatus"];
+    items: DependencyEvaluation[];
+    blockerMessages: string[];
+  } {
+    const deps = task.dependencies ?? [];
+    if (deps.length === 0) {
+      return { status: "ready", items: [], blockerMessages: [] };
+    }
+    const items: DependencyEvaluation[] = [];
+    const blockerMessages: string[] = [];
+    let hasUnauthorized = false;
+    let hasBlocked = false;
+
+    for (const dep of deps) {
+      if (!this.hasProjectPermission(dep.projectId)) {
+        hasUnauthorized = true;
+        items.push({
+          projectId: dep.projectId,
+          taskId: dep.taskId,
+          status: "unauthorized",
+        });
+        blockerMessages.push(`依赖项目 ${dep.projectId} 未授权或已撤权`);
+        continue;
+      }
+      const target = this.tasks.find(
+        (t) => t.projectId === dep.projectId && t.taskId === dep.taskId,
+      );
+      if (!target) {
+        hasBlocked = true;
+        items.push({
+          projectId: dep.projectId,
+          taskId: dep.taskId,
+          status: "missing",
+        });
+        blockerMessages.push(`依赖任务 ${dep.projectId}/${dep.taskId} 不存在`);
+        continue;
+      }
+      if (target.status === "closed") {
+        items.push({
+          projectId: dep.projectId,
+          taskId: dep.taskId,
+          status: "satisfied",
+          goal: target.goal,
+        });
+      } else {
+        hasBlocked = true;
+        items.push({
+          projectId: dep.projectId,
+          taskId: dep.taskId,
+          status: "open",
+          goal: target.goal,
+        });
+        blockerMessages.push(`等待依赖任务完成：${dep.projectId}/${dep.taskId} (${target.goal})`);
+      }
+    }
+
+    return {
+      status: hasUnauthorized ? "unauthorized" : hasBlocked ? "blocked" : "ready",
+      items,
+      blockerMessages,
+    };
   }
 
   private paths(task: Task, candidates: unknown[]) {
@@ -172,25 +400,75 @@ export class Tasks {
         (args.projectId !== undefined && args.projectId !== task.projectId) ||
         (args.workspaceId !== undefined && args.workspaceId !== task.workspaceId)) return;
     const checking = ["project_run_check", "apply_and_verify", "check_status", "check_cancel"].includes(tool);
-    const receipt = checking && ok ? z.object({
-      status: taskSchema.shape.lastCheck,
+    const receiptSchema = z.object({
+      checkId: z.string().regex(/^chk_[a-zA-Z0-9_-]{8,80}$/).optional(),
+      status: checkStatusEnum,
       deduplicated: z.boolean().optional(),
       apply: z.object({ rolledBack: z.boolean() }).optional(),
-    }).safeParse(result).data : undefined;
-    const paths = ok && !receipt?.deduplicated && !receipt?.apply?.rolledBack
-      ? changedPaths(tool, args) : [];
-    const lastCheck = receipt?.status ?? (checking && !ok ? "failed" : undefined);
+    });
+    const batch = tool === "check_status" && ok
+      ? z.object({ items: z.array(receiptSchema) }).safeParse(result).data?.items
+      : undefined;
+    // 一次查询只记一次调用；旧回执不能覆盖当前任务正在跟踪的检查。
+    const receipt = batch
+      ? batch.find(item => item.checkId === task.lastCheckId) ??
+        (!task.lastCheckId ? batch.at(-1) : undefined)
+      : checking && ok ? receiptSchema.safeParse(result).data : undefined;
+
+    const alreadyRecordedCheck =
+      !!receipt?.checkId && (task.recordedCheckIds ?? []).includes(receipt.checkId);
+    const isInProgressCheck =
+      receipt?.status === "queued" || receipt?.status === "running";
+    const isFailedApply =
+      tool === "apply_and_verify" &&
+      receipt !== undefined &&
+      !isInProgressCheck &&
+      receipt.status !== "passed" &&
+      receipt.status !== "ok";
+    const effectiveOk = ok && !isFailedApply;
+
+    // 仅在非重复、未回滚、非运行中状态时计入变更文件和写入次数
+    const allowWriteRecord =
+      ok &&
+      !receipt?.deduplicated &&
+      !alreadyRecordedCheck &&
+      !receipt?.apply?.rolledBack &&
+      !(tool === "apply_and_verify" && isInProgressCheck);
+    const paths = allowWriteRecord ? changedPaths(tool, args) : [];
+
+    // 查询历史旧 checkId 或命中历史幂等回执时，不覆盖当前任务的最新 lastCheck / lastCheckId
+    const isStaleCheckQuery =
+      receipt?.checkId !== undefined &&
+      task.lastCheckId !== undefined &&
+      receipt.checkId !== task.lastCheckId &&
+      (tool === "check_status" || !!receipt.deduplicated);
+    const shouldUpdateLastCheck = !isStaleCheckQuery;
+    const lastCheck = shouldUpdateLastCheck
+      ? (receipt?.status ?? (checking && !ok ? "failed" : undefined))
+      : undefined;
+    const nextLastCheckId =
+      shouldUpdateLastCheck && receipt?.checkId ? receipt.checkId : undefined;
     const { calls, failed, writes } = task.stats;
+
+    const finishedIds = (batch ?? (receipt ? [receipt] : []))
+      .filter(item => item.status !== "queued" && item.status !== "running")
+      .flatMap(item => item.checkId ? [item.checkId] : []);
+    const nextRecordedCheckIds = finishedIds.length
+      ? [...new Set([...(task.recordedCheckIds ?? []), ...finishedIds])].slice(-maxRecordedChecks)
+      : task.recordedCheckIds;
+
     this.save({
       ...task,
-      agentCalls: task.agentCalls + Number(ok && (tool.startsWith("paseo_") || tool === "panel_delegate")),
+      agentCalls: task.agentCalls + Number(ok && AGENT_CALL_TOOLS.has(tool)),
       ...(lastCheck ? { lastCheck } : {}),
+      ...(nextLastCheckId ? { lastCheckId: nextLastCheckId } : {}),
+      ...(nextRecordedCheckIds ? { recordedCheckIds: nextRecordedCheckIds } : {}),
       changedFiles: paths.length
         ? this.paths(task, [...task.changedFiles, ...paths])
         : task.changedFiles,
       stats: {
         calls: calls + Number(tool !== "panel_delegate"),
-        failed: failed + Number(!ok),
+        failed: failed + Number(!effectiveOk),
         writes: writes + Number(paths.length > 0),
       },
       updatedAt: Date.now(),
@@ -213,14 +491,60 @@ export class Tasks {
     }
   }
 
+  private buildHandoff(
+    task: Task,
+    visibleBaseline: string | null,
+    visibleFiles: string[],
+  ): TaskHandoff {
+    const depEval = this.evaluateDependencies(task);
+    const mergedBlockers = [
+      ...(task.blockers ?? []),
+      ...depEval.blockerMessages,
+    ];
+    const progress =
+      task.progress ??
+      (task.status === "closed"
+        ? "已完成并关闭"
+        : visibleFiles.length > 0
+          ? `进行中（已记录 ${visibleFiles.length} 个变更文件）`
+          : "进行中");
+    const nextSteps =
+      task.nextSteps && task.nextSteps.length > 0
+        ? [...task.nextSteps]
+        : depEval.status !== "ready"
+          ? ["等待或核查前置依赖任务状态后再继续写入"]
+          : task.lastCheck === "failed" || task.lastCheck === "timed_out"
+            ? ["检查最近失败的验证回执并修复问题"]
+            : ["使用增量 context_pack 读取最新变更后继续开发"];
+
+    return {
+      goal: task.goal,
+      progress,
+      workspaceId: task.workspaceId ?? null,
+      baseline: visibleBaseline,
+      completedItems: [...(task.completedItems ?? [])],
+      latestChangedFiles: visibleFiles.slice(-20),
+      lastCheck: task.lastCheck ?? null,
+      lastCheckId: task.lastCheckId ?? null,
+      pendingItems: [...(task.pendingItems ?? [])],
+      blockers: mergedBlockers,
+      nextSteps,
+      dependencyStatus: depEval.status,
+      dependencies: depEval.items,
+    };
+  }
+
   private view(task: Task) {
-    const { rootKey: _, ...view } = task;
+    const { rootKey: _rk, recordedCheckIds: _rc, ...view } = task;
     const project = this.box.config().projects.find((p) => p.id === task.projectId);
+    const visibleBaseline = project?.permissions.gitRead ? task.baseline : null;
+    const visibleFiles = this.paths(task, task.changedFiles);
     return {
       ...view,
-      baseline: project?.permissions.gitRead ? task.baseline : null,
-      changedFiles: this.paths(task, task.changedFiles),
+      baseline: visibleBaseline,
+      changedFiles: visibleFiles,
       stats: { ...task.stats },
+      handoff: this.buildHandoff(task, visibleBaseline, visibleFiles),
     };
   }
 
@@ -235,33 +559,110 @@ export class Tasks {
     });
   }
 
+  completionStats(): { completedTotal: number; completedWithoutAgent: number } {
+    let completedTotal = 0;
+    let completedWithoutAgent = 0;
+    for (const t of this.tasks) {
+      if (t.status === "closed") {
+        completedTotal += 1;
+        if (t.agentCalls === 0) completedWithoutAgent += 1;
+      }
+    }
+    return { completedTotal, completedWithoutAgent };
+  }
+
   register(add: Register): void {
     add("task_create", "创建持久任务并记录当前提交基线", {
-      projectId: idSchema, workspaceId: idSchema.optional(), goal, summary: summary.default(""),
-    }, ({ projectId, workspaceId, goal, summary }) =>
+      projectId: idSchema,
+      workspaceId: idSchema.optional(),
+      goal,
+      summary: summary.default(""),
+      progress: progressSchema.optional(),
+      completedItems: itemList.optional(),
+      pendingItems: itemList.optional(),
+      blockers: itemList.optional(),
+      nextSteps: itemList.optional(),
+      dependencies: dependenciesSchema.optional(),
+    }, ({
+      projectId, workspaceId, goal, summary,
+      progress, completedItems, pendingItems, blockers, nextSteps, dependencies,
+    }) =>
       this.scope(projectId, workspaceId, (root) => {
+        const validatedDeps = dependencies
+          ? this.validateDependencies(undefined, dependencies)
+          : undefined;
         const now = Date.now();
         const task: Task = {
-          taskId: "task_" + randomUUID(), projectId, goal, summary,
+          taskId: "task_" + randomUUID(),
+          projectId,
+          goal,
+          summary,
           ...(workspaceId !== undefined ? { workspaceId } : {}),
-          rootKey: rootKey(root), baseline: this.baseline(projectId),
-          changedFiles: [], stats: { calls: 0, failed: 0, writes: 0 }, agentCalls: 0,
-          status: "open", createdAt: now, updatedAt: now, leaseUntil: 0,
+          ...(progress !== undefined ? { progress } : {}),
+          ...(completedItems !== undefined ? { completedItems } : {}),
+          ...(pendingItems !== undefined ? { pendingItems } : {}),
+          ...(blockers !== undefined ? { blockers } : {}),
+          ...(nextSteps !== undefined ? { nextSteps } : {}),
+          ...(validatedDeps && validatedDeps.length > 0 ? { dependencies: validatedDeps } : {}),
+          rootKey: rootKey(root),
+          baseline: this.baseline(projectId),
+          changedFiles: [],
+          stats: { calls: 0, failed: 0, writes: 0 },
+          agentCalls: 0,
+          status: "open",
+          createdAt: now,
+          updatedAt: now,
+          leaseUntil: 0,
         };
         this.save(task);
         return this.view(task);
       }),
     );
-    add("task_resume", "恢复未关闭任务的上下文", key, ({ projectId, taskId }) =>
+    add("task_resume", "恢复未关闭任务的上下文与跨聊天交接摘要", key, ({ projectId, taskId }) =>
       this.view(this.open(projectId, taskId)),
     );
-    add("task_update", "更新任务目标或摘要", {
-      ...key, goal: goal.optional(), summary: summary.optional(),
-    }, ({ projectId, taskId, goal, summary }) => {
+    add("task_update", "更新任务目标、摘要、进度、交接清单或跨项目依赖", {
+      ...key,
+      goal: goal.optional(),
+      summary: summary.optional(),
+      progress: progressSchema.optional(),
+      completedItems: itemList.optional(),
+      pendingItems: itemList.optional(),
+      blockers: itemList.optional(),
+      nextSteps: itemList.optional(),
+      dependencies: dependenciesSchema.optional(),
+    }, ({
+      projectId, taskId, goal, summary,
+      progress, completedItems, pendingItems, blockers, nextSteps, dependencies,
+    }) => {
       const task = this.open(projectId, taskId);
-      if (goal === undefined && summary === undefined) throw new Denied("缺少任务更新内容");
-      const next = {
-        ...task, goal: goal ?? task.goal, summary: summary ?? task.summary, updatedAt: Date.now(),
+      if (
+        goal === undefined &&
+        summary === undefined &&
+        progress === undefined &&
+        completedItems === undefined &&
+        pendingItems === undefined &&
+        blockers === undefined &&
+        nextSteps === undefined &&
+        dependencies === undefined
+      ) {
+        throw new Denied("缺少任务更新内容");
+      }
+      const validatedDeps =
+        dependencies !== undefined
+          ? this.validateDependencies(taskId, dependencies)
+          : task.dependencies;
+      const next: Task = {
+        ...task,
+        goal: goal ?? task.goal,
+        summary: summary ?? task.summary,
+        ...(progress !== undefined ? { progress } : {}),
+        ...(completedItems !== undefined ? { completedItems } : {}),
+        ...(pendingItems !== undefined ? { pendingItems } : {}),
+        ...(blockers !== undefined ? { blockers } : {}),
+        ...(nextSteps !== undefined ? { nextSteps } : {}),
+        ...(validatedDeps !== undefined ? { dependencies: validatedDeps } : {}),
+        updatedAt: Date.now(),
       };
       this.save(next);
       return this.view(next);
@@ -275,8 +676,16 @@ export class Tasks {
       ...key, summary: summary.optional(),
     }, ({ projectId, taskId, summary }) => {
       const task = this.open(projectId, taskId);
+      const activeHolds = this.activeTransactions.get(task.rootKey);
+      if (activeHolds && activeHolds.size > 0) {
+        throw new Denied("工作区存在未结束的后台验证事务，暂不允许关闭任务");
+      }
       const next: Task = {
-        ...task, status: "closed", summary: summary ?? task.summary, updatedAt: Date.now(), leaseUntil: 0,
+        ...task,
+        status: "closed",
+        summary: summary ?? task.summary,
+        updatedAt: Date.now(),
+        leaseUntil: 0,
       };
       this.save(next);
       return this.view(next);

@@ -14,10 +14,12 @@ import {
   buildDockerRunArgs,
   redactText,
   summarizeCheckOutput,
+  type BatchCheckStatusResponse,
   type CheckReceiptResponse,
   type DockerRunOutcome,
   type DockerRunRequest,
   type DockerRunner,
+  type SnapshotStoreLike,
 } from "../src/server/checks";
 import { sha256Hex } from "../src/server/tools/fs-tools";
 
@@ -643,10 +645,10 @@ test("后台执行、并发限制、取消、超时、stop() 与重启持久化�
     const schema = z.strictObject(shape);
     reloadedHandlers.set(name, (input, sig) => fn(schema.parse(input), sig));
   });
-  const recovered = reloadedHandlers.get("check_status")!(
+  const recovered = (await reloadedHandlers.get("check_status")!(
     { projectId: "projB", checkId: "chk_orphanedrun12345" },
     new AbortController().signal,
-  ) as CheckReceiptResponse;
+  )) as CheckReceiptResponse;
   assert.equal(recovered.status, "failed");
   assert.match(recovered.error ?? "", /重启/);
 
@@ -965,4 +967,427 @@ test("apply_and_verify 复用批量编辑/补丁、失败自动回滚与幂等�
     assert.equal(sum.locations[0].file, "src/app.ts");
     assert.equal(sum.locations[0].code, "TS1005");
   });
+});
+
+test("check_status 有界等待（提前完成/超时/断线不影响后台）、多检查批量查询与 waitAny", async (t) => {
+  const resolvers: Array<(o: DockerRunOutcome) => void> = [];
+  const h = createChecksHarness(
+    t,
+    {
+      runImpl: (req) =>
+        new Promise<DockerRunOutcome>((resolve) => {
+          req.signal.addEventListener(
+            "abort",
+            () =>
+              resolve({
+                exitCode: null,
+                stdout: "",
+                stderr: "",
+                timedOut: false,
+                cancelled: true,
+                truncated: false,
+              }),
+            { once: true },
+          );
+          resolvers.push(resolve);
+        }),
+    },
+    { maxConcurrentGlobal: 4, maxConcurrentPerRoot: 1 },
+  );
+
+  // 1. 启动后台检查：立即返回 running
+  const bg = await h.call("project_run_check", {
+    projectId: "projA",
+    check: "test",
+    background: true,
+    operationId: "wait-op-1",
+  });
+  assert.equal(bg.status, "running");
+
+  // 2. 有界等待超时：返回当前 running 状态，不重复执行也不取消后台任务
+  const timedWait = await h.call("check_status", {
+    projectId: "projA",
+    operationId: "wait-op-1",
+    waitMs: 40,
+  });
+  assert.equal(timedWait.status, "running");
+  assert.equal(timedWait.waitTimedOut, true);
+  assert.equal(h.state.runCalls.length, 1);
+
+  // 3. 客户端断线（AbortSignal 中止等待）：等待取消，但后台检查继续运行
+  const waitAbort = new AbortController();
+  const abortPromise = h.call(
+    "check_status",
+    {
+      projectId: "projA",
+      checkId: bg.checkId,
+      waitMs: 5_000,
+    },
+    { signal: waitAbort.signal },
+  );
+  setTimeout(() => waitAbort.abort(), 15);
+  await assert.rejects(abortPromise, /等待已取消/);
+  assert.equal(h.state.runCalls[0].signal.aborted, false);
+  assert.equal(
+    (await h.call("check_status", { projectId: "projA", checkId: bg.checkId })).status,
+    "running",
+  );
+
+  // 4. 有界等待提前完成
+  setTimeout(() => {
+    resolvers[0]({
+      exitCode: 0,
+      stdout: "ok\n",
+      stderr: "",
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+    });
+  }, 20);
+  const early = await h.call("check_status", {
+    projectId: "projA",
+    checkId: bg.checkId,
+    waitMs: 2_000,
+  });
+  assert.equal(early.status, "passed");
+  assert.equal(early.waitTimedOut, false);
+  assert.ok((early.waitedMs ?? 0) < 1_000);
+
+  // 5. 已终止任务立即返回（不等待 waitMs）
+  const t0 = Date.now();
+  const instant = await h.call("check_status", {
+    projectId: "projA",
+    checkId: bg.checkId,
+    waitMs: 5_000,
+  });
+  assert.equal(instant.status, "passed");
+  assert.equal(instant.waitedMs, 0);
+  assert.ok(Date.now() - t0 < 500);
+
+  // 6. 多检查批量查询与 waitAny（使用一个已完成 + 一个运行中）
+  const bg2 = await h.call("project_run_check", {
+    projectId: "projA",
+    check: "typecheck",
+    background: true,
+    operationId: "wait-op-2",
+  });
+  assert.equal(bg2.status, "running");
+
+  const batchAny = await h.call<BatchCheckStatusResponse>("check_status", {
+    projectId: "projA",
+    operationIds: ["wait-op-1", "wait-op-2"],
+    waitMs: 2_000,
+    waitAny: true,
+  });
+  assert.equal(batchAny.items.length, 2);
+  assert.equal(batchAny.anyFinished, true);
+  assert.equal(batchAny.allFinished, false);
+  assert.deepEqual(batchAny.completedIds, [bg.checkId]);
+  assert.deepEqual(batchAny.pendingIds, [bg2.checkId]);
+  assert.equal(batchAny.waitTimedOut, false);
+
+  // 批量等待全部完成（checkIds）
+  setTimeout(() => {
+    resolvers[1]({
+      exitCode: 0,
+      stdout: "tsc ok\n",
+      stderr: "",
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+    });
+  }, 20);
+  const batchAll = await h.call<BatchCheckStatusResponse>("check_status", {
+    projectId: "projA",
+    checkIds: [bg.checkId, bg2.checkId],
+    waitMs: 2_000,
+    waitAny: false,
+  });
+  assert.equal(batchAll.allFinished, true);
+  assert.equal(batchAll.pendingIds.length, 0);
+  assert.equal(batchAll.waitTimedOut, false);
+});
+
+test("验证结果聚合（三态区分/体积限制/Git摘要）与回滚外部修改冲突保护", async (t) => {
+  let runGate!: (o: DockerRunOutcome) => void;
+  let blockRun = false;
+  const h = createChecksHarness(t, {
+    runImpl: () => {
+      if (!blockRun) {
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: "ok\n",
+          stderr: "",
+          timedOut: false,
+          cancelled: false,
+          truncated: false,
+        });
+      }
+      return new Promise<DockerRunOutcome>((resolve) => {
+        runGate = resolve;
+      });
+    },
+  });
+  const { repoA } = h.repos;
+  const idxFile = path.join(repoA, "src", "index.ts");
+
+  // 初始化 git 仓库以验证 includeGitStatus
+  const git = (...args: string[]) =>
+    execFileSync("git", args, {
+      cwd: repoA,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: h.base, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Tester");
+  git("config", "user.email", "tester@example.com");
+  git("add", ".");
+  git("commit", "-qm", "init");
+
+  // 在仓库中放入 .env 与 private/secret.txt，验证 includeGitStatus 绝不泄露黑名单文件名
+  fs.writeFileSync(path.join(repoA, ".env"), "SECRET=1\n", "utf8");
+  fs.mkdirSync(path.join(repoA, "private"), { recursive: true });
+  fs.writeFileSync(path.join(repoA, "private", "secret.txt"), "topsecret\n", "utf8");
+
+  // 1. 通过 apply_and_verify 写入并聚合返回当前磁盘文件、精简内容与 gitStatus
+  const res = await h.call("apply_and_verify", {
+    projectId: "projA",
+    operationId: "agg-op-1",
+    operations: [
+      {
+        action: "edit",
+        path: "src/index.ts",
+        edits: [{ oldText: "value = 1", newText: "value = 1234567890" }],
+      },
+    ],
+    checks: ["test"],
+    includeFiles: true,
+    includeContent: true,
+    maxFileChars: 100,
+    includeGitStatus: true,
+  });
+  assert.equal(res.status, "passed");
+  assert.equal(res.applyFiles?.length, 1);
+  assert.equal(res.applyFiles?.[0].verifiedHash, sha256Hex("export const value = 1234567890;\n"));
+  assert.equal(res.currentFiles?.length, 1);
+  assert.equal(res.currentFiles?.[0].matchesVerified, true);
+  assert.equal(res.currentFiles?.[0].content, "export const value = 1234567890;\n");
+  assert.equal(res.gitStatus?.clean, false);
+  assert.ok(res.gitStatus?.entries.some((e) => e.includes("src/index.ts")));
+  assert.equal(
+    res.gitStatus?.entries.some((e) => e.includes(".env") || e.includes("private")),
+    false,
+    "gitStatus 必须过滤 .env 与黑名单目录文件名",
+  );
+
+  // 2. 磁盘被外部再次修改后，check_status 区分历史验证哈希与当前真实磁盘哈希
+  fs.writeFileSync(idxFile, "export const value = 777;\n", "utf8");
+  const statusAfterDrift = await h.call("check_status", {
+    projectId: "projA",
+    operationId: "agg-op-1",
+    includeFiles: true,
+    includeContent: true,
+  });
+  assert.equal(
+    statusAfterDrift.applyFiles?.[0].verifiedHash,
+    sha256Hex("export const value = 1234567890;\n"),
+  );
+  assert.equal(
+    statusAfterDrift.currentFiles?.[0].sha256,
+    sha256Hex("export const value = 777;\n"),
+  );
+  assert.equal(statusAfterDrift.currentFiles?.[0].matchesVerified, false);
+
+  // 3. 回滚期间出现外部修改时不得覆盖外部修改，并记录 rollbackConflicts
+  blockRun = true;
+  const started = await h.call("apply_and_verify", {
+    projectId: "projA",
+    operationId: "conflict-op-1",
+    background: true,
+    operations: [
+      {
+        action: "edit",
+        path: "src/index.ts",
+        edits: [{ oldText: "value = 777", newText: "value = 888" }],
+      },
+    ],
+    checks: ["test"],
+    rollbackOnFailure: true,
+  });
+  assert.equal(started.status, "running");
+  assert.equal(fs.readFileSync(idxFile, "utf8"), "export const value = 888;\n");
+
+  // 外部在验证运行期间修改了同一个文件
+  const externalContent = "export const value = 999999; // external edit\n";
+  fs.writeFileSync(idxFile, externalContent, "utf8");
+
+  // 验证失败触发回滚 -> 不得覆盖外部修改
+  runGate({
+    exitCode: 1,
+    stdout: "test failed\n",
+    stderr: "",
+    timedOut: false,
+    cancelled: false,
+    truncated: false,
+  });
+  const afterConflict = await h.call("check_status", {
+    projectId: "projA",
+    operationId: "conflict-op-1",
+    waitMs: 2_000,
+    includeFiles: true,
+  });
+  assert.equal(afterConflict.status, "failed");
+  assert.equal(afterConflict.apply?.rolledBack, false);
+  assert.ok(afterConflict.apply?.rollbackConflicts?.includes("src/index.ts"));
+  assert.equal(fs.readFileSync(idxFile, "utf8"), externalContent);
+  assert.equal(afterConflict.currentFiles?.[0].sha256, sha256Hex(externalContent));
+});
+
+test("WEB2-A 接口契约 V1 兼容接入：apply_and_verify 统一替换、expectedReplacements 与 snapshotId", async (t) => {
+  const base = fs.mkdtempSync(path.resolve(".checks-contract-test-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const repo = path.join(base, "repo");
+  setupRepo(repo);
+  fs.writeFileSync(path.join(repo, "src", "a.ts"), "export const tag = 'V1';\n", "utf8");
+  fs.writeFileSync(path.join(repo, "src", "b.ts"), "export const tag = 'V1';\n", "utf8");
+
+  const config = configSchema.parse({
+    server: {},
+    projects: [
+      {
+        id: "projA",
+        name: "Contract Project",
+        rootPath: repo,
+        checkImage: "local/node-check:20-alpine",
+        permissions: { fsRead: true, fsWrite: true, runChecks: true },
+      },
+    ],
+  });
+
+  const dataDir = path.join(base, "data");
+  const box = new Sandbox(() => config, dataDir);
+  const { runner } = createMockRunner();
+
+  // 模拟 A 契约的 SnapshotStoreLike
+  const snapshotMap = new Map<string, Record<string, string>>();
+  const snapshotStore: SnapshotStoreLike = {
+    resolveHashes(snapshotId, ctx) {
+      assert.equal(ctx.projectId, "projA");
+      assert.equal(ctx.rootPath, repo);
+      const found = snapshotMap.get(snapshotId);
+      if (!found) throw new Denied(`无效或已过期的 snapshotId：${snapshotId}`);
+      return found;
+    },
+  };
+
+  const checks = new Checks(box, { runner, snapshotStore });
+  t.after(() => checks.stop());
+
+  const handlers = new Map<string, (input: unknown, sig: AbortSignal) => Promise<unknown>>();
+  checks.register((name, _d, shape, fn) => {
+    const schema = z.strictObject(shape);
+    handlers.set(name, async (input, sig) => fn(schema.parse(input), sig));
+  });
+  const call = <T = CheckReceiptResponse>(name: string, args: unknown) =>
+    handlers.get(name)!(args, new AbortController().signal) as Promise<T>;
+
+  const hashA = sha256Hex("export const tag = 'V1';\n");
+  const hashB = sha256Hex("export const tag = 'V1';\n");
+  snapshotMap.set("snp_contract_001", {
+    "src/a.ts": hashA,
+    "src/b.ts": hashB,
+  });
+
+  // 1. expectedReplacements（数字语义为每文件期望替换次数）不匹配时零修改拒绝
+  await assert.rejects(
+    call("apply_and_verify", {
+      projectId: "projA",
+      paths: ["src/a.ts", "src/b.ts"],
+      oldText: "'V1'",
+      newText: "'V2'",
+      expectedReplacements: 2,
+      snapshotId: "snp_contract_001",
+      checks: ["test"],
+    }),
+    /替换次数不匹配/,
+  );
+  assert.equal(fs.readFileSync(path.join(repo, "src", "a.ts"), "utf8"), "export const tag = 'V1';\n");
+
+  // 1b. snapshotId 缺少非新建目标文件时直接拒绝，防止绕过并发校验
+  snapshotMap.set("snp_partial_001", { "src/a.ts": hashA });
+  await assert.rejects(
+    call("apply_and_verify", {
+      projectId: "projA",
+      paths: ["src/a.ts", "src/b.ts"],
+      oldText: "'V1'",
+      newText: "'V2'",
+      snapshotId: "snp_partial_001",
+      checks: ["test"],
+    }),
+    /快照中缺少目标文件哈希/,
+  );
+
+  // 1c. 显式预期哈希与 snapshotId 哈希冲突时必须报错
+  await assert.rejects(
+    call("apply_and_verify", {
+      projectId: "projA",
+      paths: ["src/a.ts"],
+      oldText: "'V1'",
+      newText: "'V2'",
+      snapshotId: "snp_contract_001",
+      expectedHashes: { "src/a.ts": "0".repeat(64) },
+      checks: ["test"],
+    }),
+    /与 snapshotId 快照哈希冲突/,
+  );
+
+  // 2. 使用统一替换 + snapshotId + expectedReplacements（每文件 1 次）成功应用并验证
+  const res = await call("apply_and_verify", {
+    projectId: "projA",
+    operationId: "unified-replace-1",
+    paths: ["src/a.ts", "src/b.ts"],
+    oldText: "'V1'",
+    newText: "'V2'",
+    expectedReplacements: 1,
+    snapshotId: "snp_contract_001",
+    checks: ["test"],
+    includeFiles: true,
+  });
+  assert.equal(res.status, "passed");
+  assert.equal(res.apply?.filesChanged, 2);
+  assert.equal(res.apply?.modified, 2);
+  assert.equal(res.currentFiles?.length, 2);
+  assert.equal(fs.readFileSync(path.join(repo, "src", "a.ts"), "utf8"), "export const tag = 'V2';\n");
+  assert.equal(fs.readFileSync(path.join(repo, "src", "b.ts"), "utf8"), "export const tag = 'V2';\n");
+
+  // 2b. 支持 Record<string, number> 形式的 expectedReplacements
+  snapshotMap.set("snp_contract_002", {
+    "src/a.ts": sha256Hex("export const tag = 'V2';\n"),
+    "src/b.ts": sha256Hex("export const tag = 'V2';\n"),
+  });
+  const resMap = await call("apply_and_verify", {
+    projectId: "projA",
+    operationId: "unified-replace-2",
+    paths: ["src/a.ts", "src/b.ts"],
+    oldText: "'V2'",
+    newText: "'V3'",
+    expectedReplacements: { "src/a.ts": 1, "src/b.ts": 1 },
+    snapshotId: "snp_contract_002",
+    checks: ["test"],
+  });
+  assert.equal(resMap.status, "passed");
+  assert.equal(fs.readFileSync(path.join(repo, "src", "a.ts"), "utf8"), "export const tag = 'V3';\n");
+
+  // 3. 快照已过期（磁盘内容已变为 V3），再次用旧 snapshotId 必须被哈希并发保护拒绝
+  await assert.rejects(
+    call("apply_and_verify", {
+      projectId: "projA",
+      paths: ["src/a.ts"],
+      oldText: "'V3'",
+      newText: "'V4'",
+      snapshotId: "snp_contract_001",
+      checks: ["test"],
+    }),
+    /哈希不匹配/,
+  );
 });

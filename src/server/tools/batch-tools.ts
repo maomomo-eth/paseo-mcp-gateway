@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { idSchema, type Permission } from "../../shared/types";
+import {
+  snapshotIdSchema,
+  type BatchFailureDetail,
+  type SnapshotContext,
+  type SnapshotStoreLike,
+} from "../../shared/web2-types";
 import { Sandbox, Denied, existing } from "../sandbox";
+import { SnapshotStore } from "../snapshot-store";
 import type { Register } from "../mcp-server";
 import {
   MAX_FILE_BYTES,
@@ -31,12 +38,34 @@ export const BATCH_LIMITS = {
   maxHunkSearchDistance: 50,
 } as const;
 
+export class BatchEditDenied extends Denied {
+  constructor(
+    message: string,
+    readonly failure: BatchFailureDetail,
+  ) {
+    super(message);
+  }
+}
+
+export interface BatchExecutionContext<T = SnapshotStore> {
+  snapshots?: T;
+  workspaceId?: string;
+  taskId?: string;
+  subjectKey?: string;
+}
+
+export interface BatchToolsOptions {
+  snapshots?: SnapshotStore;
+  getSubjectKey?: () => string | undefined;
+}
+
 // ==================== Schema 导出（供 batchTools 与 apply_and_verify 复用） ====================
 
 export const readBatchItemSchema = z.strictObject({
   path: locationSchema,
   startLine: z.int().positive().default(1),
   endLine: z.int().positive().optional(),
+  knownHash: sha256Schema.optional(),
 });
 
 export const fsReadBatchShape = {
@@ -53,6 +82,8 @@ export const fsReadBatchShape = {
     .max(BATCH_LIMITS.maxReadTotalChars)
     .default(BATCH_LIMITS.maxReadTotalChars),
   continueOnError: z.boolean().default(false),
+  createSnapshot: z.boolean().default(false),
+  sinceSnapshotId: snapshotIdSchema.optional(),
 };
 export const fsReadBatchSchema = z.strictObject(fsReadBatchShape);
 export type FsReadBatchInput = z.output<typeof fsReadBatchSchema>;
@@ -61,6 +92,7 @@ export const batchTextEditSchema = z.strictObject({
   oldText: z.string().min(1).max(MAX_FILE_BYTES),
   newText: z.string().max(MAX_FILE_BYTES),
   replaceAll: z.boolean().default(false),
+  expectedReplacements: z.int().positive().optional(),
 });
 
 export const batchEditOpSchema = z.discriminatedUnion("action", [
@@ -89,23 +121,59 @@ export const batchEditOpSchema = z.discriminatedUnion("action", [
 ]);
 export type BatchEditOperation = z.output<typeof batchEditOpSchema>;
 
-export const fsBatchEditShape = {
-  projectId: idSchema,
-  operations: z
-    .array(batchEditOpSchema)
-    .min(1)
-    .max(BATCH_LIMITS.maxEditFiles),
-  allowDelete: z.boolean().default(false),
-  dryRun: z.boolean().default(false),
-};
-export const fsBatchEditSchema = z.strictObject(fsBatchEditShape);
-export type FsBatchEditInput = z.output<typeof fsBatchEditSchema>;
-
 export const expectedHashesSchema = z
   .record(locationSchema, sha256Schema)
   .refine((obj) => Object.keys(obj).length <= BATCH_LIMITS.maxEditFiles, {
     message: `expectedHashes 最多包含 ${BATCH_LIMITS.maxEditFiles} 项`,
   });
+
+export const expectedReplacementsSchema = z.union([
+  z.int().positive(),
+  z
+    .record(locationSchema, z.int().positive())
+    .refine((obj) => Object.keys(obj).length <= BATCH_LIMITS.maxEditFiles, {
+      message: `expectedReplacements 最多包含 ${BATCH_LIMITS.maxEditFiles} 项`,
+    }),
+]);
+
+export const uniformReplaceFieldsShape = {
+  paths: z
+    .array(locationSchema)
+    .min(1)
+    .max(BATCH_LIMITS.maxEditFiles)
+    .optional(),
+  oldText: z.string().min(1).max(MAX_FILE_BYTES).optional(),
+  newText: z.string().max(MAX_FILE_BYTES).optional(),
+  replaceAll: z.boolean().default(false),
+  expectedReplacements: expectedReplacementsSchema.optional(),
+  snapshotId: snapshotIdSchema.optional(),
+  expectedHash: sha256Schema.optional(),
+  expectedHashes: expectedHashesSchema.optional(),
+  compact: z.boolean().default(false),
+};
+
+export const fsBatchEditShape = {
+  projectId: idSchema,
+  operations: z
+    .array(batchEditOpSchema)
+    .min(1)
+    .max(BATCH_LIMITS.maxEditFiles)
+    .optional(),
+  ...uniformReplaceFieldsShape,
+  allowDelete: z.boolean().default(false),
+  dryRun: z.boolean().default(false),
+};
+export const fsBatchEditSchema = z.strictObject(fsBatchEditShape);
+export type FsBatchEditInput = z.output<typeof fsBatchEditSchema>;
+export type PlanBatchEditInput = Omit<
+  FsBatchEditInput,
+  "replaceAll" | "compact" | "allowDelete" | "dryRun"
+> & {
+  replaceAll?: boolean;
+  compact?: boolean;
+  allowDelete?: boolean;
+  dryRun?: boolean;
+};
 
 export const patchInputShape = {
   projectId: idSchema,
@@ -134,7 +202,8 @@ export type ApplyPatchInput = z.output<typeof applyPatchSchema>;
 export interface ReadBatchEntryOk {
   path: string;
   ok: true;
-  content: string;
+  content?: string;
+  unchanged?: boolean;
   truncated: boolean;
   sha256: string;
   bytes: number;
@@ -155,6 +224,9 @@ export interface ReadBatchResult {
   files: ReadBatchEntry[];
   totalChars: number;
   truncated: boolean;
+  unchangedCount?: number;
+  snapshotId?: string;
+  snapshotExpiresAt?: number;
 }
 
 export type PlannedAction = "create" | "modify" | "delete";
@@ -212,10 +284,10 @@ export interface BatchEditFileSummary {
   path: string;
   action: "edit" | "write" | "delete";
   change: PlannedAction;
-  beforeHash: string | null;
+  beforeHash?: string | null;
   afterHash: string | null;
-  beforeBytes: number;
-  afterBytes: number;
+  beforeBytes?: number;
+  afterBytes?: number;
   changed: boolean;
   replacements?: number;
   backup?: string;
@@ -231,6 +303,9 @@ export interface BatchEditResult {
     modified: number;
     deleted: number;
     totalWriteBytes: number;
+    totalReplacements?: number;
+    mode?: "operations" | "uniform_replace";
+    snapshotUsed?: string;
   };
 }
 
@@ -513,11 +588,37 @@ export function commitPlannedChanges(
 
 // ==================== 1. fs_read_batch ====================
 
+function buildSnapshotContext(
+  box: Sandbox,
+  projectId: string,
+  ctx?: BatchExecutionContext<SnapshotStoreLike>,
+): SnapshotContext {
+  return {
+    projectId,
+    rootPath: box.workspaceRoot(projectId),
+    workspaceId: ctx?.workspaceId,
+    taskId: ctx?.taskId,
+    subjectKey: ctx?.subjectKey,
+  };
+}
+
 export function readBatchFiles(
   box: Sandbox,
   input: FsReadBatchInput,
+  ctx?: BatchExecutionContext,
 ): ReadBatchResult {
   const root = box.project(input.projectId, "fsRead").rootPath;
+
+  let sinceHashes: Record<string, string> | undefined;
+  if (input.sinceSnapshotId !== undefined) {
+    if (!ctx?.snapshots) {
+      throw new Denied("当前环境未启用快照服务");
+    }
+    sinceHashes = ctx.snapshots.resolveHashes(
+      input.sinceSnapshotId,
+      buildSnapshotContext(box, input.projectId, ctx),
+    );
+  }
 
   // 预检全部路径和行号范围（安全边界错误始终立即拒绝，不受 continueOnError 影响）
   const validated = input.files.map((item) => {
@@ -530,8 +631,10 @@ export function readBatchFiles(
   });
 
   const results: ReadBatchEntry[] = [];
+  const snapshotFiles: Record<string, string> = {};
   let totalChars = 0;
   let anyTruncated = false;
+  let unchangedCount = 0;
 
   for (const { item, abs, rel } of validated) {
     let info: ReturnType<typeof readUtf8File>;
@@ -547,15 +650,38 @@ export function readBatchFiles(
         : err;
     }
 
+    snapshotFiles[rel] = info.sha256;
+
     const lines = info.text.split(/\n/);
     const totalLines = lines.length;
     const slicedLines = lines.slice(item.startLine - 1, item.endLine);
-    const fullSlice = slicedLines.join("\n");
     const actualEndLine =
       slicedLines.length === 0
         ? Math.min(item.startLine - 1, totalLines)
         : item.startLine + slicedLines.length - 1;
 
+    const knownHash =
+      item.knownHash !== undefined
+        ? normalizeSha256(item.knownHash)
+        : sinceHashes?.[rel];
+
+    if (knownHash !== undefined && knownHash === info.sha256) {
+      unchangedCount++;
+      results.push({
+        path: rel,
+        ok: true,
+        unchanged: true,
+        truncated: false,
+        sha256: info.sha256,
+        bytes: info.bytes,
+        totalLines,
+        startLine: item.startLine,
+        endLine: actualEndLine,
+      });
+      continue;
+    }
+
+    const fullSlice = slicedLines.join("\n");
     const remainingBudget = Math.max(0, input.maxTotalChars - totalChars);
     const allowedChars = Math.min(input.maxCharsPerFile, remainingBudget);
     const content = fullSlice.slice(0, allowedChars);
@@ -576,19 +702,52 @@ export function readBatchFiles(
     });
   }
 
+  let snapshotId: string | undefined;
+  let snapshotExpiresAt: number | undefined;
+  if (input.createSnapshot) {
+    if (!ctx?.snapshots) {
+      throw new Denied("当前环境未启用快照服务");
+    }
+    if (Object.keys(snapshotFiles).length > 0) {
+      const created = ctx.snapshots.create(
+        buildSnapshotContext(box, input.projectId, ctx),
+        snapshotFiles,
+      );
+      snapshotId = created.snapshotId;
+      snapshotExpiresAt = created.expiresAt;
+    }
+  }
+
   return {
     files: results,
     totalChars,
     truncated: anyTruncated,
+    ...(unchangedCount > 0 ? { unchangedCount } : {}),
+    ...(snapshotId ? { snapshotId, snapshotExpiresAt } : {}),
   };
 }
 
 // ==================== 2. fs_batch_edit ====================
 
+function failAt(
+  index: number,
+  relPath: string,
+  phase: BatchFailureDetail["phase"],
+  reason: string,
+): never {
+  throw new BatchEditDenied(`[#${index + 1} ${relPath}] ${reason}`, {
+    index,
+    path: relPath,
+    phase,
+    reason,
+  });
+}
+
 function applyTextEdits(
   original: string,
   edits: z.output<typeof batchTextEditSchema>[],
   relPath: string,
+  opIndex: number,
 ): { next: string; replacements: number } {
   let current = original;
   let totalReplacements = 0;
@@ -601,21 +760,61 @@ function applyTextEdits(
         count++;
         at += edit.oldText.length;
       }
-      if (count === 0)
-        throw new Denied(`未匹配，请检查上下文：${relPath}（第 ${i + 1} 处）`);
-      const delta = Buffer.byteLength(edit.newText) - Buffer.byteLength(edit.oldText);
-      if (Buffer.byteLength(current) + delta * count > MAX_FILE_BYTES)
-        throw new Denied(`修改后内容超过 2 MiB：${relPath}`);
+      if (count === 0) {
+        failAt(
+          opIndex,
+          relPath,
+          "match",
+          `未匹配，请检查上下文：${relPath}（第 ${i + 1} 处）`,
+        );
+      }
+      if (
+        edit.expectedReplacements !== undefined &&
+        count !== edit.expectedReplacements
+      ) {
+        failAt(
+          opIndex,
+          relPath,
+          "match",
+          `替换次数不匹配：期望 ${edit.expectedReplacements} 次，实际 ${count} 次（${relPath}）`,
+        );
+      }
+      const delta =
+        Buffer.byteLength(edit.newText) - Buffer.byteLength(edit.oldText);
+      if (Buffer.byteLength(current) + delta * count > MAX_FILE_BYTES) {
+        failAt(opIndex, relPath, "limit", `修改后内容超过 2 MiB：${relPath}`);
+      }
       current = current.replaceAll(edit.oldText, () => edit.newText);
       totalReplacements += count;
     } else {
+      if (
+        edit.expectedReplacements !== undefined &&
+        edit.expectedReplacements !== 1
+      ) {
+        failAt(
+          opIndex,
+          relPath,
+          "validate",
+          `替换次数不匹配：单次替换模式下 expectedReplacements 只能为 1，如需多次替换请设置 replaceAll: true（${relPath}）`,
+        );
+      }
       const idx = current.indexOf(edit.oldText);
-      if (idx < 0)
-        throw new Denied(`未匹配，请检查上下文：${relPath}（第 ${i + 1} 处）`);
-      if (current.lastIndexOf(edit.oldText) !== idx)
-        throw new Denied(
+      if (idx < 0) {
+        failAt(
+          opIndex,
+          relPath,
+          "match",
+          `未匹配，请检查上下文：${relPath}（第 ${i + 1} 处）`,
+        );
+      }
+      if (current.lastIndexOf(edit.oldText) !== idx) {
+        failAt(
+          opIndex,
+          relPath,
+          "match",
           `匹配多处，请提供更精确的上下文：${relPath}（第 ${i + 1} 处）`,
         );
+      }
       current =
         current.slice(0, idx) +
         edit.newText +
@@ -623,19 +822,133 @@ function applyTextEdits(
       totalReplacements += 1;
     }
     if (Buffer.byteLength(current, "utf8") > MAX_FILE_BYTES) {
-      throw new Denied(`修改后内容超过 2 MiB：${relPath}`);
+      failAt(opIndex, relPath, "limit", `修改后内容超过 2 MiB：${relPath}`);
     }
   }
   return { next: current, replacements: totalReplacements };
 }
 
+function normalizeBatchEditInput(
+  input: PlanBatchEditInput,
+): {
+  operations: BatchEditOperation[];
+  mode: "operations" | "uniform_replace";
+} {
+  const hasOperations = input.operations !== undefined;
+  const hasUniform =
+    input.paths !== undefined ||
+    input.oldText !== undefined ||
+    input.newText !== undefined ||
+    input.expectedReplacements !== undefined;
+
+  if (hasOperations && hasUniform) {
+    throw new Denied("operations 与统一替换参数（paths/oldText/newText）不能同时提供");
+  }
+  if (!hasOperations && !hasUniform) {
+    throw new Denied("必须提供 operations 或统一替换参数（paths、oldText、newText）");
+  }
+
+  if (hasOperations) {
+    return { operations: input.operations!, mode: "operations" };
+  }
+
+  if (!input.paths || input.paths.length === 0) {
+    throw new Denied("统一替换模式必须提供非空 paths");
+  }
+  if (input.oldText === undefined || input.newText === undefined) {
+    throw new Denied("统一替换模式必须同时提供 oldText 和 newText");
+  }
+  if (input.paths.length > 1 && input.expectedHash !== undefined) {
+    throw new Denied(
+      "多文件统一替换不支持单个 expectedHash，请使用 expectedHashes 或 snapshotId",
+    );
+  }
+
+  const perFileExpected =
+    typeof input.expectedReplacements === "object"
+      ? new Map(
+          Object.entries(input.expectedReplacements).map(([p, count]) => [
+            p.replace(/\\/g, "/").replace(/^\.\//, ""),
+            count,
+          ]),
+        )
+      : undefined;
+
+  const normalizedPaths = new Set(
+    input.paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")),
+  );
+  if (perFileExpected) {
+    for (const key of perFileExpected.keys()) {
+      if (!normalizedPaths.has(key)) {
+        throw new Denied(`expectedReplacements 包含未在 paths 中的路径：${key}`);
+      }
+    }
+  }
+
+  const operations: BatchEditOperation[] = input.paths.map((rawPath) => {
+    const norm = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const expectedCount =
+      typeof input.expectedReplacements === "number"
+        ? input.expectedReplacements
+        : perFileExpected?.get(norm);
+    return {
+      action: "edit",
+      path: rawPath,
+      edits: [
+        {
+          oldText: input.oldText!,
+          newText: input.newText!,
+          replaceAll: input.replaceAll ?? false,
+          ...(expectedCount !== undefined
+            ? { expectedReplacements: expectedCount }
+            : {}),
+        },
+      ],
+    };
+  });
+
+  return { operations, mode: "uniform_replace" };
+}
+
+export function estimateLegacyBatchPayloadBytes(
+  projectId: string,
+  operations: BatchEditOperation[],
+  resolvedHashes: Map<string, string>,
+  options: { allowDelete?: boolean; dryRun?: boolean },
+): number {
+  const expanded = operations.map((op) => {
+    const norm = op.path.replace(/\\/g, "/").replace(/^\.\//, "");
+    const hash = op.expectedHash ?? resolvedHashes.get(norm);
+    return hash ? { ...op, expectedHash: hash } : op;
+  });
+  return Buffer.byteLength(
+    JSON.stringify({
+      projectId,
+      operations: expanded,
+      ...(options.allowDelete ? { allowDelete: true } : {}),
+      ...(options.dryRun ? { dryRun: true } : {}),
+    }),
+    "utf8",
+  );
+}
+
 export function planBatchEdit(
   box: Sandbox,
-  input: FsBatchEditInput,
-): { changes: PlannedFileChange[]; files: BatchEditFileSummary[]; totalWriteBytes: number } {
+  input: PlanBatchEditInput,
+  ctx?: BatchExecutionContext<SnapshotStoreLike>,
+): {
+  changes: PlannedFileChange[];
+  files: BatchEditFileSummary[];
+  totalWriteBytes: number;
+  totalReplacements: number;
+  mode: "operations" | "uniform_replace";
+  snapshotUsed?: string;
+} {
+  const { operations, mode } = normalizeBatchEditInput(input);
+
   // 1. 默认不删除 + 总操作数限制
   let totalOps = 0;
-  for (const op of input.operations) {
+  for (const op of operations) {
     if (op.action === "delete" && !input.allowDelete) {
       throw new Denied("默认禁止删除文件，请显式设置 allowDelete: true");
     }
@@ -647,25 +960,62 @@ export function planBatchEdit(
     );
   }
 
-  // 2. 逐项按需权限校验、去重、预检和内存演算
+  // 2. 若使用 snapshotId，实时鉴权并解析快照哈希表（快照本身不授予任何权限）
+  let snapshotHashes: Record<string, string> | undefined;
+  if (input.snapshotId !== undefined) {
+    // 快照始终需要至少 fsRead 权限校验，防止撤权后探测快照
+    box.project(input.projectId, "fsRead");
+    if (!ctx?.snapshots) {
+      throw new Denied("当前环境未启用快照服务");
+    }
+    snapshotHashes = ctx.snapshots.resolveHashes(
+      input.snapshotId,
+      buildSnapshotContext(box, input.projectId, ctx),
+    );
+  }
+
+  // 3. 若使用顶层 expectedHashes，先归一化并校验路径归属
+  const topExpectedByAbs = new Map<string, string>();
+  if (input.expectedHashes) {
+    for (const [rawPath, hash] of Object.entries(input.expectedHashes)) {
+      const { abs, rel } = validateFileTarget(box, input.projectId, rawPath, [
+        "fsRead",
+      ]);
+      if (topExpectedByAbs.has(abs)) {
+        throw new Denied(`expectedHashes 包含重复路径：${rel}`);
+      }
+      topExpectedByAbs.set(abs, normalizeSha256(hash));
+    }
+  }
+
+  const resolvedHashLog = new Map<string, string>();
+
+  // 4. 逐项按需权限校验、去重、预检和内存演算
   const seen = new Set<string>();
   const changes: PlannedFileChange[] = [];
   const files: BatchEditFileSummary[] = [];
   let totalWriteBytes = 0;
+  let totalReplacements = 0;
 
-  for (const op of input.operations) {
+  for (let opIdx = 0; opIdx < operations.length; opIdx++) {
+    const op = operations[opIdx];
+    const hasHashGuard =
+      op.expectedHash !== undefined ||
+      input.expectedHash !== undefined ||
+      input.expectedHashes !== undefined ||
+      snapshotHashes !== undefined;
+
     const perms: Permission[] = [];
     if (input.dryRun) {
-      // 只读预演仅按需校验 fsRead
       perms.push("fsRead");
     } else if (op.action === "edit") {
       perms.push("fsRead", "fsWrite");
     } else if (op.action === "write") {
       perms.push("fsWrite");
-      if (op.expectedHash !== undefined) perms.push("fsRead");
+      if (hasHashGuard) perms.push("fsRead");
     } else if (op.action === "delete") {
       perms.push("fsDelete");
-      if (op.expectedHash !== undefined) perms.push("fsRead");
+      if (hasHashGuard) perms.push("fsRead");
     }
 
     const { abs, rel, root } = validateFileTarget(
@@ -675,24 +1025,67 @@ export function planBatchEdit(
       perms,
     );
     if (seen.has(abs)) {
-      throw new Denied(`批量操作中包含重复路径：${rel}`);
+      failAt(opIdx, rel, "validate", `批量操作中包含重复路径：${rel}`);
     }
     seen.add(abs);
 
+    // 合并所有并发哈希预期：显式 expectedHash、顶层 expectedHashes、顶层 expectedHash、快照哈希
+    const hashes = [
+      op.expectedHash, topExpectedByAbs.get(abs), input.expectedHash,
+    ].filter((v): v is string => v !== undefined).map(normalizeSha256);
+    if (new Set(hashes).size > 1) {
+      failAt(opIdx, rel, "hash", `显式预期哈希冲突：${rel}`);
+    }
+    const explicitHash = hashes[0];
+    const snapHash = snapshotHashes?.[rel];
+
+    if (
+      explicitHash !== undefined &&
+      snapHash !== undefined &&
+      explicitHash !== snapHash
+    ) {
+      failAt(
+        opIdx,
+        rel,
+        "hash",
+        `显式预期哈希与 snapshotId 快照哈希冲突：${rel}`,
+      );
+    }
+
+    let requiredHash = explicitHash ?? snapHash;
+    if (
+      snapshotHashes !== undefined &&
+      snapHash === undefined &&
+      op.action !== "write"
+    ) {
+      failAt(
+        opIdx,
+        rel,
+        "hash",
+        `快照中缺少目标文件哈希，拒绝绕过哈希保护：${rel}`,
+      );
+    }
+    if (requiredHash) {
+      resolvedHashLog.set(rel, requiredHash);
+    }
+
     if (op.action === "edit") {
       const info = readUtf8File(abs);
-      if (
-        op.expectedHash !== undefined &&
-        info.sha256 !== normalizeSha256(op.expectedHash)
-      ) {
-        throw new Denied(`文件已变更，哈希不匹配：${rel}`);
+      if (requiredHash !== undefined && info.sha256 !== requiredHash) {
+        failAt(opIdx, rel, "hash", `文件已变更，哈希不匹配：${rel}`);
       }
-      const { next, replacements } = applyTextEdits(info.text, op.edits, rel);
+      const { next, replacements } = applyTextEdits(
+        info.text,
+        op.edits,
+        rel,
+        opIdx,
+      );
       const nextBytes = Buffer.byteLength(next, "utf8");
       const afterHash = sha256Hex(next);
       totalWriteBytes += nextBytes;
+      totalReplacements += replacements;
       if (totalWriteBytes > BATCH_LIMITS.maxTotalWriteBytes) {
-        throw new Denied("批量写入总大小超过 8 MiB 限制");
+        failAt(opIdx, rel, "limit", "批量写入总大小超过 8 MiB 限制");
       }
 
       changes.push({
@@ -709,33 +1102,52 @@ export function planBatchEdit(
         beforeRaw: info.raw,
         nextContent: next,
       });
-      files.push({
-        path: rel,
-        action: "edit",
-        change: "modify",
-        beforeHash: info.sha256,
-        afterHash,
-        beforeBytes: info.bytes,
-        afterBytes: nextBytes,
-        changed: afterHash !== info.sha256,
-        replacements,
-      });
+      files.push(
+        input.compact
+          ? {
+              path: rel,
+              action: "edit",
+              change: "modify",
+              afterHash,
+              changed: afterHash !== info.sha256,
+              replacements,
+            }
+          : {
+              path: rel,
+              action: "edit",
+              change: "modify",
+              beforeHash: info.sha256,
+              afterHash,
+              beforeBytes: info.bytes,
+              afterBytes: nextBytes,
+              changed: afterHash !== info.sha256,
+              replacements,
+            },
+      );
     } else if (op.action === "write") {
       const nextBytes = Buffer.byteLength(op.content, "utf8");
       if (nextBytes > MAX_FILE_BYTES) {
-        throw new Denied(`内容超过 2 MiB：${rel}`);
+        failAt(opIdx, rel, "limit", `内容超过 2 MiB：${rel}`);
       }
       checkParentDirectory(root, abs, rel, op.createDirs);
       const st = existing(abs);
       const existed = !!st;
       if (existed && !st.isFile()) {
-        throw new Denied(`仅支持普通文件：${rel}`);
+        failAt(opIdx, rel, "validate", `仅支持普通文件：${rel}`);
       }
       if (existed && !op.overwrite) {
-        throw new Denied(`目标文件已存在且禁止覆盖：${rel}`);
+        failAt(opIdx, rel, "validate", `目标文件已存在且禁止覆盖：${rel}`);
       }
-      if (!existed && op.expectedHash !== undefined) {
-        throw new Denied(`哈希校验失败，目标文件不存在：${rel}`);
+      if (!existed && requiredHash !== undefined) {
+        failAt(opIdx, rel, "hash", `哈希校验失败，目标文件不存在：${rel}`);
+      }
+      if (existed && snapshotHashes !== undefined && snapHash === undefined) {
+        failAt(
+          opIdx,
+          rel,
+          "hash",
+          `快照中不包含已存在目标文件，拒绝覆写：${rel}`,
+        );
       }
 
       let beforeHash: string | null = null;
@@ -744,11 +1156,8 @@ export function planBatchEdit(
       let beforeRaw: Buffer | undefined;
       if (existed) {
         const rawInfo = readRawFile(abs);
-        if (
-          op.expectedHash !== undefined &&
-          rawInfo.sha256 !== normalizeSha256(op.expectedHash)
-        ) {
-          throw new Denied(`文件已变更，哈希不匹配：${rel}`);
+        if (requiredHash !== undefined && rawInfo.sha256 !== requiredHash) {
+          failAt(opIdx, rel, "hash", `文件已变更，哈希不匹配：${rel}`);
         }
         beforeHash = rawInfo.sha256;
         beforeBytes = rawInfo.bytes;
@@ -759,7 +1168,7 @@ export function planBatchEdit(
       const afterHash = sha256Hex(op.content);
       totalWriteBytes += nextBytes;
       if (totalWriteBytes > BATCH_LIMITS.maxTotalWriteBytes) {
-        throw new Denied("批量写入总大小超过 8 MiB 限制");
+        failAt(opIdx, rel, "limit", "批量写入总大小超过 8 MiB 限制");
       }
       const changeKind: PlannedAction = existed ? "modify" : "create";
       changes.push({
@@ -776,27 +1185,34 @@ export function planBatchEdit(
         beforeRaw,
         nextContent: op.content,
       });
-      files.push({
-        path: rel,
-        action: "write",
-        change: changeKind,
-        beforeHash,
-        afterHash,
-        beforeBytes,
-        afterBytes: nextBytes,
-        changed: !existed || afterHash !== beforeHash,
-      });
+      files.push(
+        input.compact
+          ? {
+              path: rel,
+              action: "write",
+              change: changeKind,
+              afterHash,
+              changed: !existed || afterHash !== beforeHash,
+            }
+          : {
+              path: rel,
+              action: "write",
+              change: changeKind,
+              beforeHash,
+              afterHash,
+              beforeBytes,
+              afterBytes: nextBytes,
+              changed: !existed || afterHash !== beforeHash,
+            },
+      );
     } else if (op.action === "delete") {
       const st = existing(abs);
       if (!st?.isFile()) {
-        throw new Denied(`目标文件不存在或不是普通文件：${rel}`);
+        failAt(opIdx, rel, "validate", `目标文件不存在或不是普通文件：${rel}`);
       }
       const rawInfo = readRawFile(abs);
-      if (
-        op.expectedHash !== undefined &&
-        rawInfo.sha256 !== normalizeSha256(op.expectedHash)
-      ) {
-        throw new Denied(`文件已变更，哈希不匹配：${rel}`);
+      if (requiredHash !== undefined && rawInfo.sha256 !== requiredHash) {
+        failAt(opIdx, rel, "hash", `文件已变更，哈希不匹配：${rel}`);
       }
       changes.push({
         path: rel,
@@ -811,31 +1227,69 @@ export function planBatchEdit(
         beforeMode: rawInfo.mode,
         beforeRaw: rawInfo.data,
       });
-      files.push({
-        path: rel,
-        action: "delete",
-        change: "delete",
-        beforeHash: rawInfo.sha256,
-        afterHash: null,
-        beforeBytes: rawInfo.bytes,
-        afterBytes: 0,
-        changed: true,
-      });
+      files.push(
+        input.compact
+          ? {
+              path: rel,
+              action: "delete",
+              change: "delete",
+              afterHash: null,
+              changed: true,
+            }
+          : {
+              path: rel,
+              action: "delete",
+              change: "delete",
+              beforeHash: rawInfo.sha256,
+              afterHash: null,
+              beforeBytes: rawInfo.bytes,
+              afterBytes: 0,
+              changed: true,
+            },
+      );
     }
   }
 
-  return { changes, files, totalWriteBytes };
+  // 记录压缩请求节省的参数字节数统计
+  if (ctx?.snapshots && (mode === "uniform_replace" || input.snapshotId)) {
+    const legacyBytes = estimateLegacyBatchPayloadBytes(
+      input.projectId,
+      operations,
+      resolvedHashLog,
+      { allowDelete: input.allowDelete, dryRun: input.dryRun },
+    );
+    const actualBytes = Buffer.byteLength(JSON.stringify(input), "utf8");
+    ctx.snapshots.recordPayloadSavings?.(legacyBytes, actualBytes);
+  }
+
+  return {
+    changes,
+    files,
+    totalWriteBytes,
+    totalReplacements,
+    mode,
+    snapshotUsed: input.snapshotId,
+  };
 }
 
 export function runBatchEdit(
   box: Sandbox,
-  input: FsBatchEditInput,
+  input: PlanBatchEditInput,
   hooks?: CommitHooks,
+  ctx?: BatchExecutionContext,
 ): { result: BatchEditResult; transaction?: CommittedTransaction } {
-  const { changes, files, totalWriteBytes } = planBatchEdit(box, input);
+  const dryRun = input.dryRun ?? false;
+  const {
+    changes,
+    files,
+    totalWriteBytes,
+    totalReplacements,
+    mode,
+    snapshotUsed,
+  } = planBatchEdit(box, input, ctx);
   let transaction: CommittedTransaction | undefined;
 
-  if (!input.dryRun) {
+  if (!dryRun) {
     transaction = commitPlannedChanges(box, input.projectId, changes, hooks);
     for (const file of files) {
       const backup = transaction.backups.get(file.path);
@@ -849,8 +1303,8 @@ export function runBatchEdit(
 
   return {
     result: {
-      applied: !input.dryRun,
-      dryRun: input.dryRun,
+      applied: !dryRun,
+      dryRun,
       files,
       summary: {
         filesChanged: files.length,
@@ -858,6 +1312,10 @@ export function runBatchEdit(
         modified,
         deleted,
         totalWriteBytes,
+        ...(mode === "uniform_replace"
+          ? { totalReplacements, mode }
+          : {}),
+        ...(snapshotUsed ? { snapshotUsed } : {}),
       },
     },
     transaction,
@@ -1686,18 +2144,56 @@ export function applyUnifiedPatch(
 
 // ==================== MCP 工具注册入口 ====================
 
-export function batchTools(add: Register, box: Sandbox) {
+function extractExecutionContext(
+  args: Record<string, unknown>,
+  snapshots: SnapshotStore,
+  getSubjectKey?: () => string | undefined,
+): BatchExecutionContext {
+  return {
+    snapshots,
+    workspaceId:
+      typeof args.workspaceId === "string" ? args.workspaceId : undefined,
+    taskId: typeof args.taskId === "string" ? args.taskId : undefined,
+    subjectKey: getSubjectKey ? getSubjectKey() : undefined,
+  };
+}
+
+export function batchTools(
+  add: Register,
+  box: Sandbox,
+  options?: BatchToolsOptions,
+) {
+  const snapshots = options?.snapshots ?? new SnapshotStore();
   add(
     "fs_read_batch",
-    "批量按行读取多个 UTF-8 文件，返回完整文件 sha256 及总字符预算控制",
+    "批量按行读取多个 UTF-8 文件，支持增量省略未变正文、返回完整文件 sha256 及可选生成短 snapshotId",
     fsReadBatchShape,
-    (a) => readBatchFiles(box, a),
+    (a) =>
+      readBatchFiles(
+        box,
+        a,
+        extractExecutionContext(
+          a as unknown as Record<string, unknown>,
+          snapshots,
+          options?.getSubjectKey,
+        ),
+      ),
   );
   add(
     "fs_batch_edit",
-    "原子化批量编辑/写入多个文件，支持全量预检、哈希并发保护、dryRun 与失败自动恢复（默认禁止删除）",
+    "原子化批量编辑/统一替换/写入多个文件，支持全量预检、snapshotId 或哈希并发保护、dryRun 与失败自动恢复（默认禁止删除）",
     fsBatchEditShape,
-    (a) => runBatchEdit(box, a).result,
+    (a) =>
+      runBatchEdit(
+        box,
+        a,
+        undefined,
+        extractExecutionContext(
+          a as unknown as Record<string, unknown>,
+          snapshots,
+          options?.getSubjectKey,
+        ),
+      ).result,
   );
   add(
     "patch_preview",

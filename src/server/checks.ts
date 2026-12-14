@@ -4,19 +4,38 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import type { SnapshotStoreLike } from "../shared/web2-types";
+export type { SnapshotStoreLike } from "../shared/web2-types";
 import { idSchema, type Project } from "../shared/types";
 import { Denied, Sandbox, existing } from "./sandbox";
 import type { Register } from "./mcp-server";
-import { readRawFile, sha256Hex } from "./tools/fs-tools";
+import {
+  normalizeSha256,
+  readRawFile,
+  readUtf8File,
+  sha256Hex,
+} from "./tools/fs-tools";
 import {
   BATCH_LIMITS,
-  batchEditOpSchema,
+  fsBatchEditShape,
+  uniformReplaceFieldsShape,
   commitPlannedChanges,
-  expectedHashesSchema,
+  parseUnifiedDiff,
   planBatchEdit,
   planUnifiedPatch,
   type CommittedTransaction,
+  type PlannedAction,
+  type PlannedFileChange,
 } from "./tools/batch-tools";
+import {
+  CheckScheduler,
+  QueueCancelledError,
+  QueueTimeoutError,
+  type CheckSchedulerConfig,
+  type CheckSchedulerStats,
+  type QueueInfo,
+  type SchedulerLease,
+} from "./check-scheduler";
 
 const execFileAsync = promisify(execFile);
 const noFollow = fs.constants.O_NOFOLLOW ?? 0;
@@ -39,10 +58,21 @@ export const TRUSTED_IMAGE_RE =
 
 export const CHECK_LIMITS = {
   maxConcurrentGlobal: 2,
+  maxConcurrentPerProject: 1,
   maxConcurrentPerRoot: 1,
+  maxMemoryMiB: 4096,
+  maxQueueSize: 20,
+  queueTimeoutMs: 60_000,
   defaultTimeoutMs: 120_000,
   minTimeoutMs: 5_000,
   maxTimeoutMs: 300_000,
+  maxWaitMs: 25_000,
+  maxBatchStatusIds: 20,
+  defaultFileReadChars: 4_000,
+  maxFileReadChars: 32_000,
+  defaultTotalReadChars: 16_000,
+  maxTotalReadChars: 64_000,
+  maxGitStatusEntries: 50,
   maxCopyFiles: 5_000,
   maxCopyFileBytes: 2 * 1024 * 1024,
   maxCopyTotalBytes: 64 * 1024 * 1024,
@@ -54,6 +84,22 @@ export const CHECK_LIMITS = {
 } as const;
 
 // ==================== Schema 导出 ====================
+
+const aggregationOptionsShape = {
+  includeFiles: z.boolean().default(false),
+  includeContent: z.boolean().default(false),
+  maxFileChars: z
+    .int()
+    .min(100)
+    .max(CHECK_LIMITS.maxFileReadChars)
+    .default(CHECK_LIMITS.defaultFileReadChars),
+  maxTotalChars: z
+    .int()
+    .min(100)
+    .max(CHECK_LIMITS.maxTotalReadChars)
+    .default(CHECK_LIMITS.defaultTotalReadChars),
+  includeGitStatus: z.boolean().default(false),
+};
 
 export const projectRunCheckShape = {
   projectId: idSchema,
@@ -71,28 +117,28 @@ export type ProjectRunCheckInput = z.output<typeof projectRunCheckSchema>;
 
 export const applyAndVerifyShape = {
   projectId: idSchema,
-  operations: z
-    .array(batchEditOpSchema)
-    .min(1)
-    .max(BATCH_LIMITS.maxEditFiles)
-    .optional(),
+  operations: fsBatchEditShape.operations,
+  ...uniformReplaceFieldsShape,
   patch: z.string().min(1).max(BATCH_LIMITS.maxPatchBytes).optional(),
   strip: z.int().min(0).max(5).optional(),
   createDirs: z.boolean().default(true),
   allowDelete: z.boolean().default(false),
-  expectedHashes: expectedHashesSchema.optional(),
   checks: z
     .array(checkKindSchema)
     .min(1)
     .max(CHECK_KINDS.length),
   rollbackOnFailure: z.boolean().default(true),
-  background: z.boolean().default(false).describe("多步或耗时检查建议开启，返回后用 check_status 查询终态及回滚结果"),
+  background: z
+    .boolean()
+    .default(false)
+    .describe("多步或耗时检查建议开启，返回后用 check_status 查询终态及回滚结果"),
   timeoutMs: z
     .int()
     .min(CHECK_LIMITS.minTimeoutMs)
     .max(CHECK_LIMITS.maxTimeoutMs)
     .default(CHECK_LIMITS.defaultTimeoutMs),
   operationId: operationIdSchema.optional(),
+  ...aggregationOptionsShape,
 };
 export const applyAndVerifySchema = z.strictObject(applyAndVerifyShape);
 export type ApplyAndVerifyInput = z.output<typeof applyAndVerifySchema>;
@@ -101,6 +147,19 @@ export const checkStatusShape = {
   projectId: idSchema,
   checkId: checkIdSchema.optional(),
   operationId: operationIdSchema.optional(),
+  checkIds: z
+    .array(checkIdSchema)
+    .min(1)
+    .max(CHECK_LIMITS.maxBatchStatusIds)
+    .optional(),
+  operationIds: z
+    .array(operationIdSchema)
+    .min(1)
+    .max(CHECK_LIMITS.maxBatchStatusIds)
+    .optional(),
+  waitMs: z.int().min(0).max(CHECK_LIMITS.maxWaitMs).default(0),
+  waitAny: z.boolean().default(false),
+  ...aggregationOptionsShape,
 };
 export const checkStatusSchema = z.strictObject(checkStatusShape);
 export type CheckStatusInput = z.output<typeof checkStatusSchema>;
@@ -150,6 +209,43 @@ export interface CheckStepReceipt {
   summary?: CheckSummary;
 }
 
+/**
+ * 持久化在历史回执中的修改文件记录（记录修改前、应用后、验证/回滚结束时的哈希，不含源码）。
+ */
+export interface ApplyFileReceipt {
+  path: string;
+  action: PlannedAction;
+  beforeHash: string | null;
+  afterHash: string | null;
+  verifiedExists?: boolean;
+  verifiedHash?: string | null;
+  verifiedBytes?: number;
+}
+
+/**
+ * 实时核验磁盘返回的当前文件状态（绝不写入历史回执，避免历史哈希冒充当前状态）。
+ */
+export interface CurrentFileState {
+  path: string;
+  exists: boolean;
+  sha256: string | null;
+  bytes: number;
+  matchesVerified: boolean;
+  content?: string;
+  truncated?: boolean;
+  error?: string;
+}
+
+/**
+ * 实时核验权限返回的精简 Git 状态摘要（绝不写入历史回执）。
+ */
+export interface GitStatusSummary {
+  branch?: string;
+  clean: boolean;
+  entries: string[];
+  truncated: boolean;
+}
+
 export interface CheckReceipt {
   checkId: string;
   kind: "check" | "apply_and_verify";
@@ -173,13 +269,36 @@ export interface CheckReceipt {
     deleted: number;
     rolledBack: boolean;
     rollbackError?: string;
+    rollbackConflicts?: string[];
   };
+  applyFiles?: ApplyFileReceipt[];
+  verifiedAt?: string;
 }
 
 export interface CheckReceiptResponse extends CheckReceipt {
   deduplicated?: boolean;
   alreadyFinished?: boolean;
+  waitedMs?: number;
+  waitTimedOut?: boolean;
+  queue?: QueueInfo;
+  currentFiles?: CurrentFileState[];
+  gitStatus?: GitStatusSummary;
 }
+
+export interface BatchCheckStatusResponse {
+  items: CheckReceiptResponse[];
+  completedIds: string[];
+  pendingIds: string[];
+  waitedMs: number;
+  waitTimedOut: boolean;
+  allFinished: boolean;
+  anyFinished: boolean;
+  gitStatus?: GitStatusSummary;
+}
+
+export type CheckStatusResponse =
+  | CheckReceiptResponse
+  | BatchCheckStatusResponse;
 
 interface CheckConfig {
   rootHash: string;
@@ -218,8 +337,16 @@ export interface DockerRunner {
 
 export interface ChecksOptions {
   runner?: DockerRunner;
+  scheduler?: CheckScheduler;
+  schedulerConfig?: CheckSchedulerConfig;
+  snapshotStore?: SnapshotStoreLike;
+  getSubjectKey?: () => string | undefined;
   maxConcurrentGlobal?: number;
+  maxConcurrentPerProject?: number;
   maxConcurrentPerRoot?: number;
+  maxMemoryMiB?: number;
+  maxQueueSize?: number;
+  queueTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -246,10 +373,13 @@ export function validateTrustedImageName(raw: string | undefined): string {
 }
 
 export function buildDockerRunArgs(
-  req: Pick<DockerRunRequest, "image" | "memoryMiB" | "containerName" | "workDir" | "check">,
+  req: Pick<
+    DockerRunRequest,
+    "image" | "memoryMiB" | "containerName" | "workDir" | "check"
+  >,
 ): string[] {
   // 给 npm、临时文件和 Node 堆外内存保留四分之一的容器预算。
-  const heapMiB = req.memoryMiB * 3 / 4;
+  const heapMiB = (req.memoryMiB * 3) / 4;
   return [
     "run",
     "--rm",
@@ -469,7 +599,10 @@ export function redactText(raw: string, extraPaths: string[] = []): string {
     if (p) text = text.split(p).join("<redacted-path>");
   }
   return text
-    .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, "[REDACTED_KEY]")
+    .replace(
+      /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
+      "[REDACTED_KEY]",
+    )
     .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----/g, "[REDACTED_KEY]")
     .replace(/(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
     .replace(
@@ -481,10 +614,19 @@ export function redactText(raw: string, extraPaths: string[] = []): string {
       "[REDACTED]",
     )
     .replace(/([a-z]+:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@")
-    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]")
+    .replace(
+      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+      "[REDACTED_EMAIL]",
+    )
     .replace(/\/workspace\//g, "")
-    .replace(/(?:\/(?:home|Users|root|tmp|var|etc|private|opt)\/[^\s:'"()[\]]+)/g, "<redacted-path>")
-    .replace(/[A-Za-z]:\\(?:Users|Windows|ProgramData|Temp)\\[^\s:'"()[\]]+/gi, "<redacted-path>");
+    .replace(
+      /(?:\/(?:home|Users|root|tmp|var|etc|private|opt)\/[^\s:'"()[\]]+)/g,
+      "<redacted-path>",
+    )
+    .replace(
+      /[A-Za-z]:\\(?:Users|Windows|ProgramData|Temp)\\[^\s:'"()[\]]+/gi,
+      "<redacted-path>",
+    );
 }
 
 function sanitizeRelativeFile(rawFile: string): string | undefined {
@@ -494,10 +636,16 @@ function sanitizeRelativeFile(rawFile: string): string | undefined {
     .replace(/^\/workspace\//, "")
     .replace(/^\.\//, "")
     .replace(/\\/g, "/");
-  if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean)) return undefined;
-  if (clean.includes("..") || clean.includes("\0") || clean.startsWith("<redacted"))
+  if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean))
     return undefined;
-  if (/^\.?env|node_modules\/|\.git\/|\.pem$|\.key$/i.test(clean)) return undefined;
+  if (
+    clean.includes("..") ||
+    clean.includes("\0") ||
+    clean.startsWith("<redacted")
+  )
+    return undefined;
+  if (/^\.?env|node_modules\/|\.git\/|\.pem$|\.key$/i.test(clean))
+    return undefined;
   return clean.slice(0, 180);
 }
 
@@ -633,7 +781,7 @@ export function summarizeCheckOutput(
   };
 }
 
-// ==================== 持久化回执存储（不持久化原始日志） ====================
+// ==================== 持久化回执存储（不持久化原始日志与源码） ====================
 
 interface StoredReceiptFile {
   version: 1;
@@ -708,7 +856,10 @@ class ReceiptStore {
     } else {
       this.receipts.push(clone);
       if (this.receipts.length > CHECK_LIMITS.maxReceipts) {
-        this.receipts.splice(0, this.receipts.length - CHECK_LIMITS.maxReceipts);
+        this.receipts.splice(
+          0,
+          this.receipts.length - CHECK_LIMITS.maxReceipts,
+        );
       }
     }
     this.flush();
@@ -781,7 +932,7 @@ function prepareIsolatedCopy(
     const walk = (srcDir: string, dstDir: string) => {
       const handle = fs.opendirSync(srcDir);
       try {
-        for (let entry; (entry = handle.readSync());) {
+        for (let entry; (entry = handle.readSync()); ) {
           if (entry.name === ".git" || entry.name === "node_modules") continue;
           // 根目录的构建产物不作为验证输入，保留源码树内的同名目录。
           if (srcDir === root && entry.isDirectory() && entry.name === "dist")
@@ -811,7 +962,10 @@ function prepareIsolatedCopy(
               rawInfo = readRawFile(safeSrc, CHECK_LIMITS.maxCopyFileBytes);
             } catch (err) {
               if (!(err instanceof Denied)) throw err;
-              const relative = path.relative(root, safeSrc).split(path.sep).join("/");
+              const relative = path
+                .relative(root, safeSrc)
+                .split(path.sep)
+                .join("/");
               throw new Denied(`${err.message}：${relative}`);
             }
             copiedBytes += rawInfo.bytes;
@@ -868,7 +1022,7 @@ function prepareIsolatedCopy(
   }
 }
 
-// ==================== Checks 主类 ====================
+// ==================== 辅助函数 ====================
 
 interface ActiveRun {
   checkId: string;
@@ -879,6 +1033,14 @@ interface ActiveRun {
   currentContainer?: string;
   cleanup: () => void;
   promise: Promise<void>;
+}
+
+interface AggregationRequest {
+  includeFiles: boolean;
+  includeContent: boolean;
+  maxFileChars: number;
+  maxTotalChars: number;
+  includeGitStatus: boolean;
 }
 
 function stableFingerprint(payload: unknown): string {
@@ -894,12 +1056,47 @@ function isTerminalStatus(status: CheckRunStatus): boolean {
   );
 }
 
+function normalizeRelativeLookupKey(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function parseRollbackConflicts(
+  box: Sandbox,
+  projectId: string,
+  changes: PlannedFileChange[],
+): string[] {
+  const conflicts: string[] = [];
+  for (const ch of changes) {
+    try {
+      const target = box.validatePath(projectId, ch.path, "fsRead");
+      const st = existing(target);
+      if (ch.action === "delete") {
+        if (st) conflicts.push(ch.path);
+      } else {
+        if (!st?.isFile()) {
+          conflicts.push(ch.path);
+        } else {
+          const curHash = readRawFile(target).sha256;
+          if (curHash !== ch.afterHash) conflicts.push(ch.path);
+        }
+      }
+    } catch {
+      conflicts.push(ch.path);
+    }
+  }
+  return conflicts;
+}
+
+// ==================== Checks 主类 ====================
+
 export class Checks {
   private readonly runner: DockerRunner;
+  private readonly scheduler: CheckScheduler;
   private readonly store: ReceiptStore;
+  private readonly snapshotStore?: SnapshotStoreLike;
+  private readonly getSubjectKey?: () => string | undefined;
   private readonly active = new Map<string, ActiveRun>();
-  private readonly maxConcurrentGlobal: number;
-  private readonly maxConcurrentPerRoot: number;
+  private readonly statusWaiters = new Map<string, Set<() => void>>();
   private readonly now: () => number;
   private stopped = false;
 
@@ -908,51 +1105,112 @@ export class Checks {
     options?: ChecksOptions,
   ) {
     this.runner = options?.runner ?? new DefaultDockerRunner();
-    this.store = new ReceiptStore(box.dataDir);
-    this.maxConcurrentGlobal =
-      options?.maxConcurrentGlobal ?? CHECK_LIMITS.maxConcurrentGlobal;
-    this.maxConcurrentPerRoot =
-      options?.maxConcurrentPerRoot ?? CHECK_LIMITS.maxConcurrentPerRoot;
     this.now = options?.now ?? (() => Date.now());
+    this.scheduler =
+      options?.scheduler ??
+      new CheckScheduler({
+        maxConcurrentGlobal:
+          options?.maxConcurrentGlobal ??
+          options?.schedulerConfig?.maxConcurrentGlobal ??
+          CHECK_LIMITS.maxConcurrentGlobal,
+        maxConcurrentPerProject:
+          options?.maxConcurrentPerProject ??
+          options?.schedulerConfig?.maxConcurrentPerProject ??
+          CHECK_LIMITS.maxConcurrentPerProject,
+        maxConcurrentPerRoot:
+          options?.maxConcurrentPerRoot ??
+          options?.schedulerConfig?.maxConcurrentPerRoot ??
+          CHECK_LIMITS.maxConcurrentPerRoot,
+        maxMemoryMiB:
+          options?.maxMemoryMiB ??
+          options?.schedulerConfig?.maxMemoryMiB ??
+          CHECK_LIMITS.maxMemoryMiB,
+        maxQueueSize:
+          options?.maxQueueSize ??
+          options?.schedulerConfig?.maxQueueSize ??
+          CHECK_LIMITS.maxQueueSize,
+        queueTimeoutMs:
+          options?.queueTimeoutMs ??
+          options?.schedulerConfig?.queueTimeoutMs ??
+          CHECK_LIMITS.queueTimeoutMs,
+        rejectSameRootWhenBusy: options?.schedulerConfig?.rejectSameRootWhenBusy,
+        now: this.now,
+      });
+    this.store = new ReceiptStore(box.dataDir);
+    this.snapshotStore = options?.snapshotStore;
+    this.getSubjectKey = options?.getSubjectKey;
+  }
+
+  getSchedulerStats(): CheckSchedulerStats {
+    return this.scheduler.getStats();
   }
 
   register(add: Register): void {
     add(
       "project_run_check",
-      "在隔离本地 Docker 镜像中运行固定 npm 检查脚本（test/typecheck/lint/build），支持后台与幂等回执",
+      "在隔离本地 Docker 镜像中运行固定 npm 检查脚本（test/typecheck/lint/build），支持后台、公平排队与幂等回执",
       projectRunCheckShape,
       (args, signal) => this.runCheckTool(args, signal),
     );
     add(
       "apply_and_verify",
-      "批量编辑或应用补丁并在隔离 Docker 中校验，失败可自动回滚；长检查建议用 background=true 和 operationId，随后用 check_status 查询",
+      "批量编辑、统一替换或应用补丁并在隔离 Docker 中校验，失败可自动回滚；长检查建议用 background=true 和 operationId，随后用 check_status 查询",
       applyAndVerifyShape,
       (args, signal) => this.applyAndVerifyTool(args, signal),
     );
     add(
       "check_status",
-      "查询当前项目与工作区绑定的检查任务状态与脱敏摘要",
+      "查询当前项目与工作区绑定的单个或多个检查任务状态、脱敏摘要，支持有界等待（waitMs）与当前磁盘状态聚合",
       checkStatusShape,
-      (args) => this.statusTool(args),
+      (args, signal) => this.statusTool(args, signal),
     );
     add(
       "check_cancel",
-      "取消当前项目与工作区中正在运行的检查任务并清理容器",
+      "取消当前项目与工作区中正在排队或运行的检查任务并清理容器",
       checkCancelShape,
       (args) => this.cancelTool(args),
     );
   }
 
   pendingApply(result: unknown): Promise<CheckReceipt> | undefined {
-    if (!result || typeof result !== "object" || !("checkId" in result) ||
-        typeof result.checkId !== "string") return;
+    if (
+      !result ||
+      typeof result !== "object" ||
+      !("checkId" in result) ||
+      typeof result.checkId !== "string"
+    )
+      return;
     const run = this.active.get(result.checkId);
     if (run?.receipt.kind === "apply_and_verify")
       return run.promise.then(() => run.receipt);
   }
 
+  /**
+   * 撤销指定项目的排队和运行中检查（供配置更新或权限撤销时调用）。
+   */
+  revokeProject(
+    projectId: string,
+    reason = "检查权限已撤销或配置变化",
+  ): string[] {
+    const affected = new Set<string>(
+      this.scheduler.cancelQueuedByProject(projectId, reason),
+    );
+    for (const run of Array.from(this.active.values())) {
+      if (run.projectId !== projectId) continue;
+      affected.add(run.checkId);
+      if (!run.controller.signal.aborted) {
+        run.controller.abort();
+      }
+      if (run.currentContainer && this.runner.forceRemoveContainer) {
+        void this.runner.forceRemoveContainer(run.currentContainer);
+      }
+    }
+    return Array.from(affected);
+  }
+
   stop(): void {
     this.stopped = true;
+    this.scheduler.stop("检查服务已停止");
     const nowIso = new Date(this.now()).toISOString();
     for (const run of Array.from(this.active.values())) {
       if (!run.controller.signal.aborted) {
@@ -968,8 +1226,36 @@ export class Checks {
         this.store.save(run.receipt);
       }
       run.cleanup();
+      this.notifyStatusWaiters(run.checkId);
     }
     this.active.clear();
+    for (const waiters of this.statusWaiters.values()) {
+      for (const notify of waiters) notify();
+    }
+    this.statusWaiters.clear();
+  }
+
+  private notifyStatusWaiters(checkId: string): void {
+    const waiters = this.statusWaiters.get(checkId);
+    if (!waiters || waiters.size === 0) return;
+    for (const notify of Array.from(waiters)) {
+      notify();
+    }
+  }
+
+  private registerStatusWaiter(checkId: string, cb: () => void): () => void {
+    let set = this.statusWaiters.get(checkId);
+    if (!set) {
+      set = new Set();
+      this.statusWaiters.set(checkId, set);
+    }
+    set.add(cb);
+    return () => {
+      const cur = this.statusWaiters.get(checkId);
+      if (!cur) return;
+      cur.delete(cb);
+      if (cur.size === 0) this.statusWaiters.delete(checkId);
+    };
   }
 
   private assertScopeAndPermissions(projectId: string) {
@@ -986,30 +1272,22 @@ export class Checks {
     };
   }
 
-  private assertCheckStartReady(projectId: string, expected?: CheckConfig): CheckConfig {
+  private assertCheckStartReady(
+    projectId: string,
+    expected?: CheckConfig,
+  ): CheckConfig {
     if (this.stopped) throw new Denied("检查服务已停止");
     const { project, rootHash } = this.assertScopeAndPermissions(projectId);
     const checkImage = validateTrustedImageName(project.checkImage);
     const { checkMemoryMiB } = project;
-    if (expected && (rootHash !== expected.rootHash ||
-      checkImage !== expected.checkImage || checkMemoryMiB !== expected.checkMemoryMiB))
+    if (
+      expected &&
+      (rootHash !== expected.rootHash ||
+        checkImage !== expected.checkImage ||
+        checkMemoryMiB !== expected.checkMemoryMiB)
+    )
       throw new Denied("检查配置或工作区已变化，请重试");
     return { rootHash, checkImage, checkMemoryMiB };
-  }
-
-  private assertConcurrencyAvailable(projectId: string, rootHash: string) {
-    if (this.active.size >= this.maxConcurrentGlobal) {
-      throw new Denied("全局并发检查数已达上限，请稍后重试");
-    }
-    let sameRoot = 0;
-    for (const run of this.active.values()) {
-      if (run.projectId === projectId && run.rootHash === rootHash) {
-        sameRoot++;
-      }
-    }
-    if (sameRoot >= this.maxConcurrentPerRoot) {
-      throw new Denied("当前工作区已有检查正在运行，请等待完成或先取消");
-    }
   }
 
   private lookupIdempotent(
@@ -1028,7 +1306,229 @@ export class Checks {
     if (existingRec.fingerprint !== fingerprint) {
       throw new Denied("operationId 冲突：与已有任务的参数不一致");
     }
-    return { ...existingRec, deduplicated: true };
+    const queue =
+      existingRec.status === "queued"
+        ? this.scheduler.getQueueInfo(existingRec.checkId)
+        : undefined;
+    return {
+      ...existingRec,
+      deduplicated: true,
+      ...(queue ? { queue } : {}),
+    };
+  }
+
+  /**
+   * 在验证或回滚结束时刻，记录受影响文件的真实磁盘哈希，作为“验证结束时状态”。
+   */
+  private snapshotVerifiedFiles(
+    projectId: string,
+    applyFiles: ApplyFileReceipt[] | undefined,
+  ): void {
+    if (!applyFiles || applyFiles.length === 0) return;
+    for (const f of applyFiles) {
+      try {
+        const abs = this.box.validatePath(projectId, f.path, "fsRead");
+        const st = existing(abs);
+        if (!st?.isFile()) {
+          f.verifiedExists = false;
+          f.verifiedHash = null;
+          f.verifiedBytes = 0;
+        } else {
+          const raw = readRawFile(abs);
+          f.verifiedExists = true;
+          f.verifiedHash = raw.sha256;
+          f.verifiedBytes = raw.bytes;
+        }
+      } catch {
+        f.verifiedExists = false;
+        f.verifiedHash = null;
+        f.verifiedBytes = 0;
+      }
+    }
+  }
+
+  /**
+   * 实时重新核实 fsRead 权限并读取修改文件在当前磁盘上的状态与精简内容（不写入历史回执）。
+   */
+  private readCurrentFiles(
+    projectId: string,
+    applyFiles: ApplyFileReceipt[] | undefined,
+    opts: AggregationRequest,
+  ): CurrentFileState[] | undefined {
+    if (!opts.includeFiles && !opts.includeContent) return undefined;
+    if (!applyFiles || applyFiles.length === 0) return [];
+
+    // 重新核实项目级 fsRead 权限
+    this.box.project(projectId, "fsRead");
+
+    let remainingTotal = opts.maxTotalChars;
+    const out: CurrentFileState[] = [];
+
+    for (const f of applyFiles) {
+      try {
+        const abs = this.box.validatePath(projectId, f.path, "fsRead");
+        const st = existing(abs);
+        if (!st?.isFile()) {
+          const verifiedHash =
+            f.verifiedHash !== undefined ? f.verifiedHash : f.afterHash;
+          out.push({
+            path: f.path,
+            exists: false,
+            sha256: null,
+            bytes: 0,
+            matchesVerified: verifiedHash === null,
+          });
+          continue;
+        }
+        const raw = readRawFile(abs);
+        const verifiedHash =
+          f.verifiedHash !== undefined ? f.verifiedHash : f.afterHash;
+        const entry: CurrentFileState = {
+          path: f.path,
+          exists: true,
+          sha256: raw.sha256,
+          bytes: raw.bytes,
+          matchesVerified: raw.sha256 === verifiedHash,
+        };
+        if (opts.includeContent) {
+          try {
+            const utf8 = readUtf8File(abs);
+            const allowed = Math.min(opts.maxFileChars, Math.max(0, remainingTotal));
+            const sliced = utf8.text.slice(0, allowed);
+            entry.content = sliced;
+            entry.truncated = sliced.length < utf8.text.length;
+            remainingTotal = Math.max(0, remainingTotal - sliced.length);
+          } catch (err) {
+            entry.error =
+              err instanceof Denied ? err.message : "文件内容无法按 UTF-8 读取";
+          }
+        }
+        out.push(entry);
+      } catch (err) {
+        out.push({
+          path: f.path,
+          exists: false,
+          sha256: null,
+          bytes: 0,
+          matchesVerified: false,
+          error: err instanceof Denied ? err.message : "无法读取当前文件状态",
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 实时重新核实 gitRead 权限并读取精简脱敏 Git 状态摘要（不写入历史回执）。
+   * 使用 box.gitRepository + 安全 git 参数 + --porcelain=v1 -z 并逐项过滤黑名单路径。
+   */
+  private async readCurrentGitStatus(
+    projectId: string,
+    includeGitStatus: boolean,
+  ): Promise<GitStatusSummary | undefined> {
+    if (!includeGitStatus) return undefined;
+    const { cwd, gitDir } = this.box.gitRepository(projectId, "gitRead");
+    const visible = (relPath: string): boolean => {
+      try {
+        const abs = this.box.validatePath(projectId, relPath, "gitRead");
+        if (abs === cwd || existing(abs)?.isDirectory()) return false;
+        return path.relative(cwd, abs).split(path.sep).join("/") === relPath;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const { stdout } = await execFileAsync(
+        "git",
+        [
+          "--no-pager",
+          "--literal-pathspecs",
+          "--git-dir=" + gitDir,
+          "--work-tree=" + cwd,
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "submodule.recurse=false",
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--branch",
+          "--no-renames",
+          "-uall",
+          "--ignore-submodules=all",
+        ],
+        {
+          cwd,
+          timeout: 5_000,
+          maxBuffer: 256 * 1024,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            LANG: "C.UTF-8",
+            LC_ALL: "C.UTF-8",
+            GIT_TERMINAL_PROMPT: "0",
+            GIT_OPTIONAL_LOCKS: "0",
+          },
+        },
+      );
+      const after = this.box.gitRepository(projectId, "gitRead");
+      if (after.cwd !== cwd || after.gitDir !== gitDir) {
+        throw new Denied("仓库已改变");
+      }
+      const records = stdout.split("\0").filter(Boolean);
+      let branch: string | undefined;
+      const rawEntries: string[] = [];
+      for (const rec of records) {
+        if (rec.startsWith("## ")) {
+          branch = redactText(rec.slice(3).trim(), [cwd]);
+          continue;
+        }
+        if (rec.length < 4) continue;
+        const xy = rec.slice(0, 2);
+        const file = rec.slice(3);
+        if (!visible(file)) continue;
+        rawEntries.push(`${xy} ${redactText(file, [cwd])}`);
+      }
+      const truncated = rawEntries.length > CHECK_LIMITS.maxGitStatusEntries;
+      const entries = rawEntries.slice(0, CHECK_LIMITS.maxGitStatusEntries);
+      return {
+        ...(branch ? { branch } : {}),
+        clean: entries.length === 0,
+        entries,
+        truncated,
+      };
+    } catch (err) {
+      if (err instanceof Denied) throw err;
+      return undefined;
+    }
+  }
+
+  private async enrichResponse(
+    projectId: string,
+    receipt: CheckReceiptResponse,
+    opts: AggregationRequest,
+  ): Promise<CheckReceiptResponse> {
+    const queue =
+      receipt.status === "queued"
+        ? this.scheduler.getQueueInfo(receipt.checkId)
+        : undefined;
+    const currentFiles = this.readCurrentFiles(
+      projectId,
+      receipt.applyFiles,
+      opts,
+    );
+    const gitStatus = await this.readCurrentGitStatus(
+      projectId,
+      opts.includeGitStatus,
+    );
+    return {
+      ...receipt,
+      ...(queue ? { queue } : {}),
+      ...(currentFiles !== undefined ? { currentFiles } : {}),
+      ...(gitStatus !== undefined ? { gitStatus } : {}),
+    };
   }
 
   private async executeStepsInContainer(
@@ -1082,10 +1582,12 @@ export class Checks {
         });
       } catch (err) {
         run.currentContainer = undefined;
+        // 容器异常退出时确保清理孤儿容器
+        if (this.runner.forceRemoveContainer) {
+          void this.runner.forceRemoveContainer(containerName);
+        }
         const msg =
-          err instanceof Denied
-            ? err.message
-            : "本地 Docker 检查容器执行失败";
+          err instanceof Denied ? err.message : "本地 Docker 检查容器执行失败";
         receipt.steps.push({
           check,
           status: run.controller.signal.aborted ? "cancelled" : "failed",
@@ -1136,6 +1638,145 @@ export class Checks {
     if (errorMsg) receipt.error = errorMsg;
   }
 
+  /**
+   * 依据 WEB2-A 接口契约 V1，解析 snapshotId、expectedHash 与 expectedHashes，
+   * 并规划批量编辑（支持 operations、paths+oldText+newText 统一替换、patch 三选一）。
+   * 注意：不复制事务实现，复用 batch-tools 的 planBatchEdit / planUnifiedPatch 与 commitPlannedChanges。
+   * 待集成点：A 分支合并后，planBatchEdit(this.box, input, { snapshots, workspaceId, taskId, subjectKey }) 可直接透传。
+   */
+  private planApplyChanges(
+    input: ApplyAndVerifyInput,
+    rootPath: string,
+    scope?: { workspaceId?: string; taskId?: string },
+  ): {
+    mode: "batch_edit" | "patch";
+    changes: PlannedFileChange[];
+    stats: {
+      filesChanged: number;
+      created: number;
+      modified: number;
+      deleted: number;
+    };
+  } {
+    const hasOps = input.operations !== undefined;
+    const hasPatch = input.patch !== undefined;
+    const hasUnifiedReplace =
+      input.paths !== undefined ||
+      input.oldText !== undefined ||
+      input.newText !== undefined;
+
+    const modeCount =
+      (hasOps ? 1 : 0) + (hasPatch ? 1 : 0) + (hasUnifiedReplace ? 1 : 0);
+    if (modeCount !== 1) {
+      throw new Denied(
+        "operations、patch 与统一替换（paths+oldText+newText）必须且只能提供其中一种",
+      );
+    }
+
+    if (!hasPatch) {
+      const planned = planBatchEdit(this.box, input, {
+        snapshots: this.snapshotStore,
+        workspaceId: scope?.workspaceId,
+        taskId: scope?.taskId,
+        subjectKey: this.getSubjectKey?.(),
+      });
+      return {
+        mode: "batch_edit",
+        changes: planned.changes,
+        stats: {
+          filesChanged: planned.files.length,
+          created: planned.files.filter((f) => f.change === "create").length,
+          modified: planned.files.filter((f) => f.change === "modify").length,
+          deleted: planned.files.filter((f) => f.change === "delete").length,
+        },
+      };
+    }
+
+    let snapshotHashes: Record<string, string> | undefined;
+    if (input.snapshotId) {
+      if (!this.snapshotStore) {
+        throw new Denied("快照服务未启用，无法解析 snapshotId");
+      }
+      const rawMap = this.snapshotStore.resolveHashes(input.snapshotId, {
+        projectId: input.projectId,
+        rootPath,
+        ...(scope?.workspaceId ? { workspaceId: scope.workspaceId } : {}),
+        ...(scope?.taskId ? { taskId: scope.taskId } : {}),
+        subjectKey: this.getSubjectKey?.(),
+      });
+      snapshotHashes = {};
+      for (const [k, v] of Object.entries(rawMap)) {
+        snapshotHashes[normalizeRelativeLookupKey(k)] = normalizeSha256(v);
+      }
+    }
+
+    const explicitMap: Record<string, string> = {};
+    if (input.expectedHashes) {
+      for (const [k, v] of Object.entries(input.expectedHashes)) {
+        explicitMap[normalizeRelativeLookupKey(k)] = normalizeSha256(v);
+      }
+    }
+
+    // patch 模式：校验非新建文件必须命中 snapshotId，且显式 expectedHashes 不得与快照冲突
+    let mergedExpectedHashes: Record<string, string> | undefined =
+      input.expectedHashes ? { ...explicitMap } : undefined;
+    if (snapshotHashes) {
+      const parsedPatch = parseUnifiedDiff(input.patch!, {
+        strip: input.strip,
+      });
+      mergedExpectedHashes = { ...(mergedExpectedHashes ?? {}) };
+      for (const pf of parsedPatch) {
+        const key = normalizeRelativeLookupKey(pf.path);
+        const snapHash = snapshotHashes[key];
+        if (pf.kind !== "create" && snapHash === undefined) {
+          throw new Denied(`快照中缺少目标文件哈希，拒绝跳过并发校验：${key}`);
+        }
+        const explicitHash = explicitMap[key];
+        if (
+          explicitHash !== undefined &&
+          snapHash !== undefined &&
+          explicitHash !== snapHash
+        ) {
+          throw new Denied(`显式预期哈希与 snapshotId 快照哈希冲突：${key}`);
+        }
+        if (snapHash !== undefined) {
+          mergedExpectedHashes[key] = snapHash;
+        }
+      }
+      // 对显式传入但未在补丁中的键也检查是否与快照冲突
+      for (const [key, explicitHash] of Object.entries(explicitMap)) {
+        const snapHash = snapshotHashes[key];
+        if (snapHash !== undefined && explicitHash !== snapHash) {
+          throw new Denied(`显式预期哈希与 snapshotId 快照哈希冲突：${key}`);
+        }
+      }
+    }
+
+    const planned = planUnifiedPatch(
+      this.box,
+      {
+        projectId: input.projectId,
+        patch: input.patch!,
+        strip: input.strip,
+        createDirs: input.createDirs,
+        allowDelete: input.allowDelete,
+        expectedHashes: mergedExpectedHashes,
+      },
+      "apply",
+    );
+
+    return {
+      mode: "patch",
+      changes: planned.changes,
+      stats: {
+        filesChanged: planned.files.length,
+        created: planned.files.filter((f) => f.action === "create").length,
+        modified: planned.files.filter((f) => f.action === "modify").length,
+        deleted: planned.files.filter((f) => f.action === "delete").length,
+      },
+    };
+  }
+
   private async runCheckTool(
     input: ProjectRunCheckInput,
     signal: AbortSignal,
@@ -1158,11 +1799,11 @@ export class Checks {
     );
     if (dup) return dup;
 
-    this.assertConcurrencyAvailable(input.projectId, rootHash);
+    this.scheduler.assertCanAccept(input.projectId, rootHash, checkMemoryMiB);
     const { imageId } = await this.runner.verifyLocalImage(checkImage, signal);
     if (signal.aborted || this.stopped) throw new Denied("检查已取消");
 
-    // 校验镜像异步完成后再次核对权限、幂等与并发槽位
+    // 校验镜像异步完成后再次核对权限、幂等与调度准入
     this.assertCheckStartReady(input.projectId, config);
     const dupAfter = this.lookupIdempotent(
       input.projectId,
@@ -1171,7 +1812,7 @@ export class Checks {
       fingerprint,
     );
     if (dupAfter) return dupAfter;
-    this.assertConcurrencyAvailable(input.projectId, rootHash);
+    this.scheduler.assertCanAccept(input.projectId, rootHash, checkMemoryMiB);
 
     const copy = prepareIsolatedCopy(this.box, input.projectId, [input.check]);
     const checkId = `chk_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
@@ -1188,7 +1829,6 @@ export class Checks {
       createdAt,
       steps: [],
     };
-    this.store.save(receipt);
 
     const controller = new AbortController();
     const onRequestAbort = () => {
@@ -1197,6 +1837,25 @@ export class Checks {
     if (!input.background) {
       signal.addEventListener("abort", onRequestAbort, { once: true });
     }
+
+    let acquired: ReturnType<CheckScheduler["acquire"]>;
+    try {
+      acquired = this.scheduler.acquire({
+        checkId,
+        projectId: input.projectId,
+        rootHash,
+        memoryMiB: checkMemoryMiB,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (!input.background) {
+        signal.removeEventListener("abort", onRequestAbort);
+      }
+      copy.cleanup();
+      throw err;
+    }
+
+    this.store.save(receipt);
 
     const activeRun: ActiveRun = {
       checkId,
@@ -1209,7 +1868,13 @@ export class Checks {
     };
 
     const runPromise = (async () => {
+      let lease: SchedulerLease | undefined = acquired.immediate;
       try {
+        if (!lease) {
+          lease = await acquired.promise;
+        }
+        // 获得调度槽位后再次核验权限、配置与工作区，防止排队期间撤权
+        this.assertCheckStartReady(input.projectId, config);
         await this.executeStepsInContainer(
           activeRun,
           receipt,
@@ -1219,13 +1884,35 @@ export class Checks {
           [input.check],
           input.timeoutMs,
         );
-      } finally {
-        if (!input.background) {
-          signal.removeEventListener("abort", onRequestAbort);
+      } catch (err) {
+        const finishedMs = this.now();
+        receipt.finishedAt = new Date(finishedMs).toISOString();
+        if (err instanceof QueueTimeoutError) {
+          receipt.status = "timed_out";
+          receipt.error = err.message;
+        } else if (
+          err instanceof QueueCancelledError ||
+          controller.signal.aborted
+        ) {
+          receipt.status = "cancelled";
+          receipt.error = err instanceof Denied ? err.message : "检查已取消";
+        } else {
+          receipt.status = "failed";
+          receipt.error =
+            err instanceof Denied ? err.message : "隔离检查执行失败";
         }
-        copy.cleanup();
-        this.active.delete(checkId);
-        this.store.save(receipt);
+      } finally {
+        try {
+          lease?.release();
+          if (!input.background) {
+            signal.removeEventListener("abort", onRequestAbort);
+          }
+          copy.cleanup();
+          this.active.delete(checkId);
+          this.store.save(receipt);
+        } finally {
+          this.notifyStatusWaiters(checkId);
+        }
       }
     })();
 
@@ -1233,32 +1920,54 @@ export class Checks {
     this.active.set(checkId, activeRun);
 
     if (input.background) {
-      // 后台任务立即返回最新回执（此时已置为 queued/running）
-      return this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+      void runPromise.catch(() => {});
+      const stored =
+        this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+      const queue =
+        stored.status === "queued"
+          ? this.scheduler.getQueueInfo(checkId)
+          : undefined;
+      return {
+        ...stored,
+        ...(queue ? { queue } : {}),
+      };
     }
 
     await runPromise;
-    return this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+    return (
+      this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt
+    );
   }
 
   private async applyAndVerifyTool(
     input: ApplyAndVerifyInput,
     signal: AbortSignal,
   ): Promise<CheckReceiptResponse> {
-    const hasOps = input.operations !== undefined;
-    const hasPatch = input.patch !== undefined;
-    if (hasOps === hasPatch) {
-      throw new Denied("operations 与 patch 必须且只能提供其中一项");
-    }
     if (new Set(input.checks).size !== input.checks.length) {
       throw new Denied("checks 不能包含重复项");
     }
 
+    const { rootPath } = this.assertScopeAndPermissions(input.projectId);
     const config = this.assertCheckStartReady(input.projectId);
     const { rootHash, checkImage, checkMemoryMiB } = config;
+    const aggregation: AggregationRequest = {
+      includeFiles: input.includeFiles,
+      includeContent: input.includeContent,
+      maxFileChars: input.maxFileChars,
+      maxTotalChars: input.maxTotalChars,
+      includeGitStatus: input.includeGitStatus,
+    };
+
     const fingerprint = stableFingerprint({
       kind: "apply_and_verify",
       operations: input.operations,
+      paths: input.paths,
+      oldText: input.oldText,
+      newText: input.newText,
+      replaceAll: input.replaceAll,
+      expectedReplacements: input.expectedReplacements,
+      snapshotId: input.snapshotId,
+      expectedHash: input.expectedHash,
       patch: input.patch,
       strip: input.strip,
       createDirs: input.createDirs,
@@ -1277,13 +1986,13 @@ export class Checks {
       input.operationId,
       fingerprint,
     );
-    if (dup) return dup;
+    if (dup) return this.enrichResponse(input.projectId, dup, aggregation);
 
-    this.assertConcurrencyAvailable(input.projectId, rootHash);
+    this.scheduler.assertCanAccept(input.projectId, rootHash, checkMemoryMiB);
     const { imageId } = await this.runner.verifyLocalImage(checkImage, signal);
     if (signal.aborted || this.stopped) throw new Denied("检查已取消");
 
-    // 二次确认权限、配置、幂等与并发槽位，然后再预检修改
+    // 二次确认权限、配置、幂等与调度准入，然后再预检修改
     this.assertCheckStartReady(input.projectId, config);
     const dupAfter = this.lookupIdempotent(
       input.projectId,
@@ -1291,56 +2000,20 @@ export class Checks {
       input.operationId,
       fingerprint,
     );
-    if (dupAfter) return dupAfter;
-    this.assertConcurrencyAvailable(input.projectId, rootHash);
-
-    // 预检批量编辑或标准统一补丁（若预检失败，零文件改动）
-    let mode: "batch_edit" | "patch";
-    let changes: ReturnType<typeof planBatchEdit>["changes"];
-    let stats: {
-      filesChanged: number;
-      created: number;
-      modified: number;
-      deleted: number;
-    };
-
-    if (input.operations) {
-      mode = "batch_edit";
-      const planned = planBatchEdit(this.box, {
-        projectId: input.projectId,
-        operations: input.operations,
-        allowDelete: input.allowDelete,
-        dryRun: false,
-      });
-      changes = planned.changes;
-      stats = {
-        filesChanged: planned.files.length,
-        created: planned.files.filter((f) => f.change === "create").length,
-        modified: planned.files.filter((f) => f.change === "modify").length,
-        deleted: planned.files.filter((f) => f.change === "delete").length,
-      };
-    } else {
-      mode = "patch";
-      const planned = planUnifiedPatch(
-        this.box,
-        {
-          projectId: input.projectId,
-          patch: input.patch!,
-          strip: input.strip,
-          createDirs: input.createDirs,
-          allowDelete: input.allowDelete,
-          expectedHashes: input.expectedHashes,
-        },
-        "apply",
-      );
-      changes = planned.changes;
-      stats = {
-        filesChanged: planned.files.length,
-        created: planned.files.filter((f) => f.action === "create").length,
-        modified: planned.files.filter((f) => f.action === "modify").length,
-        deleted: planned.files.filter((f) => f.action === "delete").length,
-      };
+    if (dupAfter) {
+      return this.enrichResponse(input.projectId, dupAfter, aggregation);
     }
+    this.scheduler.assertCanAccept(input.projectId, rootHash, checkMemoryMiB);
+
+    // 预检批量编辑、统一替换或标准统一补丁（若预检失败，零文件改动）
+    const scopeMeta = input as ApplyAndVerifyInput & {
+      workspaceId?: string;
+      taskId?: string;
+    };
+    const { mode, changes, stats } = this.planApplyChanges(input, rootPath, {
+      workspaceId: scopeMeta.workspaceId,
+      taskId: scopeMeta.taskId,
+    });
 
     // 落盘修改并保留可回滚事务句柄
     const transaction: CommittedTransaction = commitPlannedChanges(
@@ -1349,35 +2022,62 @@ export class Checks {
       changes,
     );
 
-    const tryRollback = (receipt?: CheckReceipt) => {
-      if (!input.rollbackOnFailure) return;
+    const tryRollback = (
+      receipt?: CheckReceipt,
+    ): { ok: boolean; error?: string; conflicts?: string[] } => {
+      if (!input.rollbackOnFailure) return { ok: true };
       try {
         transaction.rollback();
         if (receipt?.apply) receipt.apply.rolledBack = true;
+        return { ok: true };
       } catch (rbErr) {
         const rbMsg = rbErr instanceof Denied ? rbErr.message : "自动回滚失败";
+        const conflicts = parseRollbackConflicts(
+          this.box,
+          input.projectId,
+          changes,
+        );
         if (receipt?.apply) {
           receipt.apply.rolledBack = false;
           receipt.apply.rollbackError = rbMsg;
+          if (conflicts.length > 0) {
+            receipt.apply.rollbackConflicts = conflicts;
+          }
         }
+        return { ok: false, error: rbMsg, conflicts };
       }
+    };
+
+    const formatRollbackError = (err: unknown, receipt?: CheckReceipt): unknown => {
+      const rb = tryRollback(receipt);
+      if (!rb.ok) {
+        const origMsg = err instanceof Denied ? err.message : "隔离验证启动失败";
+        const conflictSuffix =
+          rb.conflicts && rb.conflicts.length > 0
+            ? `（冲突文件：${rb.conflicts.join(", ")}）`
+            : "";
+        return new Denied(
+          `${origMsg}；且自动回滚失败：${rb.error ?? "未知原因"}${conflictSuffix}`,
+        );
+      }
+      return err;
     };
 
     let copy: IsolatedCopy;
     try {
       copy = prepareIsolatedCopy(this.box, input.projectId, input.checks);
     } catch (err) {
-      if (input.rollbackOnFailure) {
-        try {
-          transaction.rollback();
-        } catch {
-          // 忽略并抛出原错误
-        }
-      }
-      throw err;
+      throw formatRollbackError(err);
     }
 
     const checkId = `chk_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const applyFiles: ApplyFileReceipt[] = changes.map((c) => ({
+      path: c.path,
+      action: c.action,
+      beforeHash: c.beforeHash,
+      afterHash: c.afterHash,
+    }));
+
     const receipt: CheckReceipt = {
       checkId,
       kind: "apply_and_verify",
@@ -1394,19 +2094,42 @@ export class Checks {
         ...stats,
         rolledBack: false,
       },
+      applyFiles,
     };
-    try {
-      this.store.save(receipt);
-    } catch (err) {
-      tryRollback(receipt);
-      copy.cleanup();
-      throw err;
-    }
 
     const controller = new AbortController();
     const onRequestAbort = () => controller.abort();
     if (!input.background) {
       signal.addEventListener("abort", onRequestAbort, { once: true });
+    }
+
+    let acquired: ReturnType<CheckScheduler["acquire"]>;
+    try {
+      acquired = this.scheduler.acquire({
+        checkId,
+        projectId: input.projectId,
+        rootHash,
+        memoryMiB: checkMemoryMiB,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (!input.background) {
+        signal.removeEventListener("abort", onRequestAbort);
+      }
+      copy.cleanup();
+      throw formatRollbackError(err, receipt);
+    }
+
+    try {
+      this.store.save(receipt);
+    } catch (err) {
+      acquired.immediate?.release();
+      this.scheduler.cancelQueued(checkId, "回执持久化失败");
+      if (!input.background) {
+        signal.removeEventListener("abort", onRequestAbort);
+      }
+      copy.cleanup();
+      throw formatRollbackError(err, receipt);
     }
 
     const activeRun: ActiveRun = {
@@ -1420,7 +2143,13 @@ export class Checks {
     };
 
     const runPromise = (async () => {
+      let lease: SchedulerLease | undefined = acquired.immediate;
       try {
+        if (!lease) {
+          lease = await acquired.promise;
+        }
+        // 获得调度槽位后再次核验权限、配置与工作区
+        this.assertCheckStartReady(input.projectId, config);
         await this.executeStepsInContainer(
           activeRun,
           receipt,
@@ -1430,16 +2159,35 @@ export class Checks {
           input.checks,
           input.timeoutMs,
         );
-      } catch {
-        receipt.status = "failed";
-        receipt.error = "隔离验证执行失败";
+      } catch (err) {
         receipt.finishedAt = new Date(this.now()).toISOString();
+        if (err instanceof QueueTimeoutError) {
+          receipt.status = "timed_out";
+          receipt.error = err.message;
+        } else if (
+          err instanceof QueueCancelledError ||
+          controller.signal.aborted
+        ) {
+          receipt.status = "cancelled";
+          receipt.error = err instanceof Denied ? err.message : "检查已取消";
+        } else {
+          receipt.status = "failed";
+          receipt.error =
+            err instanceof Denied ? err.message : "隔离验证执行失败";
+        }
       } finally {
-        if (receipt.status !== "passed") tryRollback(receipt);
-        signal.removeEventListener("abort", onRequestAbort);
-        copy.cleanup();
-        this.active.delete(checkId);
-        this.store.save(receipt);
+        try {
+          if (receipt.status !== "passed") tryRollback(receipt);
+          this.snapshotVerifiedFiles(input.projectId, receipt.applyFiles);
+          receipt.verifiedAt = new Date(this.now()).toISOString();
+          lease?.release();
+          signal.removeEventListener("abort", onRequestAbort);
+          copy.cleanup();
+          this.active.delete(checkId);
+          this.store.save(receipt);
+        } finally {
+          this.notifyStatusWaiters(checkId);
+        }
       }
     })();
 
@@ -1449,10 +2197,14 @@ export class Checks {
     if (input.background) {
       // 后台请求已返回，持久化失败不能产生无人处理的 Promise 拒绝。
       void runPromise.catch(() => {});
-      return receipt;
+      const stored =
+        this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+      return this.enrichResponse(input.projectId, stored, aggregation);
     }
     await runPromise;
-    return this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+    const finalRec =
+      this.store.findByCheckId(input.projectId, rootHash, checkId) ?? receipt;
+    return this.enrichResponse(input.projectId, finalRec, aggregation);
   }
 
   private resolveReceipt(
@@ -1484,13 +2236,214 @@ export class Checks {
     return { receipt: found, rootHash };
   }
 
-  private statusTool(input: CheckStatusInput): CheckReceiptResponse {
-    const { receipt } = this.resolveReceipt(
-      input.projectId,
-      input.checkId,
-      input.operationId,
+  private async waitForCheckIds(
+    projectId: string,
+    rootHash: string,
+    checkIds: string[],
+    waitMs: number,
+    waitAny: boolean,
+    signal: AbortSignal,
+  ): Promise<{ waitedMs: number; waitTimedOut: boolean }> {
+    const isConditionMet = (): boolean => {
+      let finishedCount = 0;
+      for (const id of checkIds) {
+        const rec = this.store.findByCheckId(projectId, rootHash, id);
+        if (!rec || isTerminalStatus(rec.status)) {
+          finishedCount++;
+        }
+      }
+      if (waitAny) return finishedCount > 0;
+      return finishedCount === checkIds.length;
+    };
+
+    if (waitMs <= 0 || isConditionMet()) {
+      return { waitedMs: 0, waitTimedOut: false };
+    }
+    if (signal.aborted) {
+      throw new Denied("等待已取消");
+    }
+
+    const waitStart = this.now();
+    return new Promise<{ waitedMs: number; waitTimedOut: boolean }>(
+      (resolve, reject) => {
+        let settled = false;
+        const unsubscribers: Array<() => void> = [];
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          for (const unsub of unsubscribers) unsub();
+          unsubscribers.length = 0;
+        };
+
+        const finish = (waitTimedOut: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({
+            waitedMs: Math.max(0, this.now() - waitStart),
+            waitTimedOut,
+          });
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Denied("等待已取消"));
+        };
+
+        const onUpdate = () => {
+          if (settled) return;
+          if (isConditionMet() || this.stopped) {
+            finish(false);
+          }
+        };
+
+        for (const id of checkIds) {
+          unsubscribers.push(this.registerStatusWaiter(id, onUpdate));
+        }
+
+        const timer = setTimeout(() => finish(true), waitMs);
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        // 防止在注册监听前状态刚刚变为终态造成竞态
+        if (isConditionMet()) {
+          finish(false);
+        }
+      },
     );
-    return receipt;
+  }
+
+  private async statusTool(
+    input: CheckStatusInput,
+    signal: AbortSignal,
+  ): Promise<CheckStatusResponse> {
+    const isBatch =
+      input.checkIds !== undefined || input.operationIds !== undefined;
+    const aggregation: AggregationRequest = {
+      includeFiles: input.includeFiles,
+      includeContent: input.includeContent,
+      maxFileChars: input.maxFileChars,
+      maxTotalChars: input.maxTotalChars,
+      includeGitStatus: input.includeGitStatus,
+    };
+
+    if (!isBatch) {
+      const { receipt, rootHash } = this.resolveReceipt(
+        input.projectId,
+        input.checkId,
+        input.operationId,
+      );
+      const { waitedMs, waitTimedOut } = await this.waitForCheckIds(
+        input.projectId,
+        rootHash,
+        [receipt.checkId],
+        input.waitMs,
+        false,
+        signal,
+      );
+      // 等待结束后重新核验权限与作用域
+      const refreshed = this.resolveReceipt(
+        input.projectId,
+        receipt.checkId,
+      ).receipt;
+      const enriched = await this.enrichResponse(
+        input.projectId,
+        refreshed,
+        aggregation,
+      );
+      if (input.waitMs > 0) {
+        enriched.waitedMs = waitedMs;
+        enriched.waitTimedOut = waitTimedOut;
+      }
+      return enriched;
+    }
+
+    // 批量查询：汇总 checkId / operationId / checkIds / operationIds 并去重
+    const { rootHash } = this.assertScopeAndPermissions(input.projectId);
+    const resolvedIds: string[] = [];
+    const seen = new Set<string>();
+
+    const addTarget = (cid?: string, oid?: string) => {
+      const { receipt } = this.resolveReceipt(input.projectId, cid, oid);
+      if (!seen.has(receipt.checkId)) {
+        seen.add(receipt.checkId);
+        resolvedIds.push(receipt.checkId);
+      }
+    };
+
+    if (input.checkId || input.operationId) {
+      addTarget(input.checkId, input.operationId);
+    }
+    for (const cid of input.checkIds ?? []) {
+      addTarget(cid, undefined);
+    }
+    for (const oid of input.operationIds ?? []) {
+      addTarget(undefined, oid);
+    }
+
+    if (resolvedIds.length === 0) {
+      throw new Denied("必须提供至少一个 checkId 或 operationId");
+    }
+    if (resolvedIds.length > CHECK_LIMITS.maxBatchStatusIds) {
+      throw new Denied(
+        `批量查询最多支持 ${CHECK_LIMITS.maxBatchStatusIds} 个检查任务`,
+      );
+    }
+
+    const { waitedMs, waitTimedOut } = await this.waitForCheckIds(
+      input.projectId,
+      rootHash,
+      resolvedIds,
+      input.waitMs,
+      input.waitAny,
+      signal,
+    );
+
+    // 等待结束后重新核验权限与作用域
+    this.assertScopeAndPermissions(input.projectId);
+
+    const items: CheckReceiptResponse[] = [];
+    const completedIds: string[] = [];
+    const pendingIds: string[] = [];
+
+    // 批量查询时 gitStatus 只查一次放在顶层，避免重复执行 git
+    const itemAggregation: AggregationRequest = {
+      ...aggregation,
+      includeGitStatus: false,
+    };
+
+    for (const id of resolvedIds) {
+      const rec = this.store.findByCheckId(input.projectId, rootHash, id);
+      if (!rec) {
+        throw new Denied("检查回执不存在或不属于当前项目工作区");
+      }
+      const enriched = await this.enrichResponse(
+        input.projectId,
+        rec,
+        itemAggregation,
+      );
+      items.push(enriched);
+      if (isTerminalStatus(rec.status)) completedIds.push(rec.checkId);
+      else pendingIds.push(rec.checkId);
+    }
+
+    const gitStatus = await this.readCurrentGitStatus(
+      input.projectId,
+      input.includeGitStatus,
+    );
+
+    return {
+      items,
+      completedIds,
+      pendingIds,
+      waitedMs,
+      waitTimedOut,
+      allFinished: pendingIds.length === 0,
+      anyFinished: completedIds.length > 0,
+      ...(gitStatus !== undefined ? { gitStatus } : {}),
+    };
   }
 
   private async cancelTool(
@@ -1505,6 +2458,9 @@ export class Checks {
       return { ...receipt, alreadyFinished: true };
     }
 
+    // 优先取消仍在调度队列中的任务
+    this.scheduler.cancelQueued(receipt.checkId, "检查已取消");
+
     const activeRun = this.active.get(receipt.checkId);
     if (!activeRun) {
       const updated: CheckReceipt = {
@@ -1514,6 +2470,7 @@ export class Checks {
         error: "检查已取消",
       };
       this.store.save(updated);
+      this.notifyStatusWaiters(receipt.checkId);
       return updated;
     }
 
