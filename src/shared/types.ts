@@ -70,22 +70,31 @@ const relayEndpoint = z.strictObject({
   username: z.string().max(255).default(""),
   hasPassword: z.boolean().default(false),
 });
+const socksSchema = relayEndpoint.extend({
+  enabled: z.boolean().default(false),
+  port: relayEndpoint.shape.port.default(1080),
+});
 export const relaySchema = relayEndpoint.extend({
   port: relayEndpoint.shape.port.default(8420),
   transport: z.enum(["tcp", "tls"]).default("tls"),
   serverName: relayHost.default(""),
   mux: z.union([z.literal(1), z.literal(2)]).default(1),
-  socks: relayEndpoint
-    .extend({
-      enabled: z.boolean().default(false),
-      port: relayEndpoint.shape.port.default(1080),
-    })
-    .prefault({}),
+  socks: socksSchema.prefault({}),
 });
 export type RelaySettings = z.infer<typeof relaySchema>;
+export const cloudflaredSchema = z.strictObject({
+  hasToken: z.boolean().default(false),
+  protocol: z.enum(["auto", "quic", "http2"]).default("auto"),
+  edgeIpVersion: z.enum(["auto", "4", "6"]).default("auto"),
+  socks: socksSchema.prefault({}),
+});
+export type CloudflaredSettings = z.infer<typeof cloudflaredSchema>;
 export const relayPasswords = z.strictObject({
   relay: z.string().max(255).optional(),
   socks: z.string().max(255).optional(),
+  cloudflaredToken: z.string().max(4096).optional(),
+  cloudflaredSocks: z.string().max(255).optional(),
+  clearCloudflaredToken: z.boolean().optional(),
 });
 export type RelayPasswords = z.infer<typeof relayPasswords>;
 export const configSchema = z.strictObject({
@@ -102,8 +111,10 @@ export const configSchema = z.strictObject({
     proxyPort: z.int().min(1024).max(65535).default(6769),
     gostRelay: z.boolean().default(false),
     gostRemotePort: z.int().min(1024).max(65535).default(16769),
+    cloudflared: z.boolean().default(false),
   }),
   relay: relaySchema.prefault({}),
+  cloudflared: cloudflaredSchema.prefault({}),
   globalRules: rulesSchema.prefault({}),
   projects: z.array(projectSchema).max(100).default([]),
   maxConcurrentAgents: z.number().int().min(1).max(20).default(3),
@@ -151,6 +162,48 @@ export const relayStatus = defineRpc({
   name: "gateway.relay",
   input: z.object({}),
   output: relayStatusSchema,
+});
+export const cloudflaredStatusSchema = z.enum([
+  "off",
+  "connecting",
+  "connected",
+  "retrying",
+  "invalid",
+  "missing",
+  "failed",
+]);
+export type CloudflaredStatus = z.infer<typeof cloudflaredStatusSchema>;
+export const cloudflaredStatus = defineRpc({
+  name: "gateway.cloudflared",
+  input: z.object({}),
+  output: cloudflaredStatusSchema,
+});
+export const cloudflaredBinaryInfoSchema = z.object({
+  installed: z.boolean(),
+  source: z.enum(["data", "system", "none"]),
+  version: z.string().optional(),
+  pinnedVersion: z.string(),
+  supported: z.boolean(),
+  installing: z.boolean(),
+  progress: z
+    .object({
+      stage: z.enum(["downloading", "verifying", "extracting"]),
+      downloaded: z.number(),
+      total: z.number().optional(),
+    })
+    .optional(),
+  error: z.string().optional(),
+});
+export type CloudflaredBinaryInfo = z.infer<
+  typeof cloudflaredBinaryInfoSchema
+>;
+export const cloudflaredBinary = defineRpc({
+  name: "gateway.cloudflared.binary",
+  input: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("info") }),
+    z.object({ action: z.literal("install") }),
+  ]),
+  output: cloudflaredBinaryInfoSchema,
 });
 export const pairing = defineRpc({
   name: "gateway.pair",

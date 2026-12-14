@@ -117,7 +117,7 @@ export function updatePasswords(
     next.serverName !== prev.serverName ||
     (next.transport === "tcp" && next.socks.enabled && proxyChanged);
   const resolve = (
-    key: keyof RelayPasswords,
+    key: "relay" | "socks",
     username: string,
     moved: boolean,
   ) => {

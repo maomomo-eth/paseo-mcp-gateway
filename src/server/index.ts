@@ -4,7 +4,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import path from "node:path";
 import os from "node:os";
-import { management, recent, pairing, relayStatus, taskBoard, delegateTask } from "../shared/types";
+import { management, recent, pairing, relayStatus, cloudflaredStatus, cloudflaredBinary, taskBoard, delegateTask } from "../shared/types";
 import { Store } from "./config-store";
 import { Gateway } from "./mcp-server";
 import { PaseoAdapter, MockAdapter } from "./paseo-bridge";
@@ -24,6 +24,13 @@ export default function contribute(server: PluginServerContext) {
   );
   const ready = gateway.start();
   server.handle(relayStatus, () => gateway.relay.status);
+  server.handle(cloudflaredStatus, () => gateway.cloudflared.status);
+  server.handle(cloudflaredBinary, async (input, context) => {
+    api = context.paseo;
+    await ready;
+    if (input.action === "install") return gateway.startCloudflaredInstall();
+    return gateway.cloudflaredBinaryInfo();
+  });
   server.handle(taskBoard, async () => {
     await ready;
     return gateway.tasks.board();

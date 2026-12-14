@@ -1,4 +1,8 @@
-import type { RelayPasswords, RelaySettings } from "../shared/types";
+import type {
+  CloudflaredSettings,
+  RelayPasswords,
+  RelaySettings,
+} from "../shared/types";
 
 // 修改连接目标或认证身份时清除对应未保存密码草稿，防止把旧目标密码提交到新目标。
 export function clearStaleRelayPasswords(
@@ -23,4 +27,19 @@ export function clearStaleRelayPasswords(
   if (clearRelay) delete passwords.relay;
   if (clearSocks) delete passwords.socks;
   return { clearRelay, clearSocks };
+}
+
+export function clearStaleCloudflaredSecrets(
+  prev: CloudflaredSettings,
+  next: CloudflaredSettings,
+  passwords: RelayPasswords,
+): { clearSocks: boolean } {
+  const socksChanged =
+    prev.socks.enabled !== next.socks.enabled ||
+    prev.socks.host !== next.socks.host ||
+    prev.socks.port !== next.socks.port ||
+    prev.socks.username !== next.socks.username;
+  const clearSocks = socksChanged && passwords.cloudflaredSocks !== undefined;
+  if (clearSocks) delete passwords.cloudflaredSocks;
+  return { clearSocks };
 }

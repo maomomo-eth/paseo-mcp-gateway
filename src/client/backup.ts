@@ -22,6 +22,8 @@ export function serializeBackup(saved: Config) {
   const config = configSchema.parse(saved);
   config.relay.hasPassword = false;
   config.relay.socks.hasPassword = false;
+  config.cloudflared.hasToken = false;
+  config.cloudflared.socks.hasPassword = false;
   return JSON.stringify(config, null, 2) + "\n";
 }
 

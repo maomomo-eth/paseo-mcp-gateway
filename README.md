@@ -30,7 +30,7 @@ paseo plugin ls
 
 选中项目只会创建草稿，所有权限默认关闭。按需开启权限，点击“保存”后授权才生效。候选列表仅在管理面板中读取，不通过 MCP 对外提供。已添加的目录不会重复列出，保存时服务端仍会校验真实路径并拒绝重复或重叠的目录。
 
-“授权项目”置顶并默认展开。点击分组标题可展开或收起“Gemini 与网关”“GOST Relay”“配置备份”和“最近调用”。收起 GOST 不会停止隧道，标题仍显示连接状态。
+“授权项目”置顶并默认展开。点击分组标题可展开或收起“Gemini 与网关”“GOST Relay”“Cloudflared 隧道”“配置备份”和“最近调用”。收起 GOST 或 Cloudflared 不会停止隧道，标题仍显示连接状态。
 
 在“配置备份”中，网页端可点击“导出 JSON”下载文件，各端均可点击“复制 JSON”。备份只包含已保存的项目、权限、网关和隧道配置，不包含未保存的草稿、密码、配对信息或审计日志。文件中有项目路径、主机名和用户名，请妥善保管。迁移到新主机时需要重新核对授权目录、填写密码并重新配对。
 
@@ -101,13 +101,32 @@ install -m 700 dist/gateway-relay "$data/gateway-relay"
 
 连接失败会自动退避重试，最长间隔为 30 秒。关闭 Relay、停用网关或停止插件时隧道同步退出。运行 `npm run test:relay` 检查协议和重连，构建辅助进程后执行 `npm test` 可额外验证跨进程启停。
 
+### 使用 Cloudflared 隧道
+
+可选方案：Cloudflare Edge → 远程托管 `cloudflared` 隧道 → 本机 OAuth 入口 `127.0.0.1:6769`，无需公网固定 IP 或自建中继服务。
+
+1. 安装 `cloudflared` 可执行文件。可在 Paseo 设置面板“Cloudflared 隧道”分组直接点击**一键安装 / 更新 `cloudflared`**（固定官方版本 `2026.12.0` 并强校验 SHA-256；若已保存 SOCKS5 前置代理，下载会自动复用该代理），或在项目根目录执行命令行安装脚本：
+
+   ```bash
+   npm run install:cloudflared
+   # 如需通过已保存的网关 SOCKS5 配置或指定代理下载：
+   npm run install:cloudflared -- --use-config-proxy
+   npm run install:cloudflared -- --proxy socks5://127.0.0.1:1080
+   ```
+
+   插件启动时优先检查数据目录 `${PASEO_GATEWAY_DIR:-$HOME/.paseo-mcp-gateway}/cloudflared`（要求数据目录权限为 `0700`，文件权限为 `0700` 且非符号链接）；若数据目录中不存在，则回退到系统标准路径（macOS 为 `/opt/homebrew/bin/cloudflared`、`/usr/local/bin/cloudflared`、`/usr/bin/cloudflared`，Linux 等系统为 `/usr/local/bin/cloudflared`、`/usr/bin/cloudflared`）。若发现路径权限不安全则拒绝启动。
+2. 在 Cloudflare Zero Trust Dashboard 创建 **Remotely-managed Tunnel**，添加 Public Hostname（例如 `mcp.example.com`）指向 `http://127.0.0.1:6769`（端口须与“本机反向代理端口”一致）。保持默认 `Host` 请求头透传，在域名的 SSL/TLS 中开启 `Always Use HTTPS`（Cloudflare 边缘会自动注入 `X-Forwarded-Proto: https`），不要在 OAuth 与 `/mcp` 路径前添加 Cloudflare Access 交互式登录页。
+3. 在 Paseo 的 MCP Gateway 设置中打开“Cloudflared 隧道”，粘贴纯 Tunnel Token 字符串并保存。未填写公网域名时隧道可连接，但本地入口只返回 503。
+4. 远程托管隧道的入口路由规则由 Cloudflare 账号下发，请仅使用受信任的专用个人 Cloudflare 账号。插件仅通过最小环境变量 `TUNNEL_TOKEN` 传递凭证，不放入命令行参数或继承无关环境变量；Token 与 SOCKS5 密码以明文保存在插件数据目录 `config.json`（权限 `0600`）中，管理接口和“配置备份”均不会返回这些凭据。
+5. **SOCKS5 前置代理（实验性，仅 HTTP/2）**：官方 `cloudflared` 原生不支持通过出站 SOCKS5 代理连接 Cloudflare 边缘，且会忽略 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（Go 二进制亦无法被基于 `LD_PRELOAD` 的 `proxychains` 拦截）。开启该选项后，插件会在 `127.0.0.1` 启动本地 TCP→SOCKS5 转发器，并配合 `--protocol http2` 与 `cloudflared` 的测试参数 `--edge` 经由 SOCKS5 代理连向边缘节点（域名交由代理端解析，支持匿名与用户名/密码认证，TLS 端到端证书仍由 `cloudflared` 校验）。该模式不支持 QUIC，且依赖内部测试参数，未来版本不保证永久兼容；如需原生前置代理或 QUIC 穿透，建议使用上方的 **GOST Relay** 或宿主机网络层 TUN 透明代理。
+
 ### 在网页中授权
 
 1. 在 Paseo 面板点击“复制 MCP 地址”。进入 [Gemini 网页版](https://gemini.google.com/)，选择 `Settings → Connected Apps → Custom apps`，添加 `https://mcp.example.com/mcp`。部分界面需先进入 `Personal Intelligence`。
 2. 点击 `Next`。网关使用 [Google 的 OAuth 接入流程](https://developers.google.com/connected-apps/mcp/oauth)，支持动态客户端注册和 PKCE，无需填写客户端密钥。
 3. 核对授权页域名，回 Paseo 点击“复制一次性配对码”，在授权页中粘贴并确认。配对码有效期为 5 分钟，不要发到聊天窗口。只对本人刚发起的连接授权。
 4. 返回 Gemini，输入 `@` 选中应用，先请求列出授权项目。建议初次只授予测试目录的读取权限。连接会继承网关当前和后续新增的项目授权。
-5. 在 Paseo 点击“撤销 Gemini 授权”可使现有令牌和配对码失效。关闭 OAuth MCP 服务并保存，将停止监听并断开插件管理的 GOST 隧道。
+5. 在 Paseo 点击“撤销 Gemini 授权”可使现有令牌和配对码失效。关闭 OAuth MCP 服务并保存，将停止监听并断开插件管理的 GOST 和 Cloudflared 隧道。
 
 目前仅支持一个活跃的 Gemini 连接，仅使用 Google 正式回调地址。旧版只在内存中保存授权，首次升级后需要重新配对一次。新版在重启插件后自动恢复已完成的配对，不恢复一次性配对码或未完成的授权。访问令牌有效期最长为 1 小时，刷新令牌每次轮换，最长授权期为 30 天，重启不会延期。撤销授权、关闭服务、更换公网域名或本机监听端口、重新配对都会使旧授权失效。
 
