@@ -217,6 +217,7 @@ function readMainHead(main: Workspace) {
 // 使用巡检的 Git 安全检查；任务和写入锁由关闭操作单独核验。
 export async function cleanupBlocker(
   box: Sandbox, projectId: string, workspaceId: string, target: Repository,
+  discardChanges = false,
 ) {
   const main = box.gitRepository(projectId, "gitRead");
   const head = await readMainHead({ rootPath: main.cwd, gitDir: main.gitDir });
@@ -224,11 +225,21 @@ export async function cleanupBlocker(
     inspectLocalState(box, projectId, {
       workspaceId, rootPath: target.cwd, gitDir: target.gitDir, main: false,
     }, head));
+  if (discardChanges) {
+    blockers.delete("changes");
+    blockers.delete("local_files");
+    // 仅删除目录，不删除分支；未合入的提交仍由该分支保留。
+    blockers.delete("unmerged");
+  }
+  if (linkedWorkspaces(main.cwd).some(wt => wt.rootPath.startsWith(target.cwd + path.sep)))
+    return "目录中还有其他工作树";
   return [...blockers].map(key => blockerNotes[key]).join("；");
 }
 
-export async function removeLinkedWorktree(main: Repository, target: string) {
-  await runWorkspaceGit(main.cwd, main.gitDir, ["worktree", "remove", "--", target]);
+export async function removeLinkedWorktree(main: Repository, target: string, discardChanges = false) {
+  await runWorkspaceGit(main.cwd, main.gitDir, [
+    "worktree", "remove", ...(discardChanges ? ["--force"] : []), "--", target,
+  ]);
 }
 
 function parseHunkRanges(diffText: string): Map<string, LineRange[]> {

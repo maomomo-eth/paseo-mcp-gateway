@@ -404,6 +404,7 @@ export function TaskBoard({
   const [closing, setClosing] = useState<{
     task: TaskBoardItem;
     cleanup: boolean;
+    otherOpenTasks: TaskBoardItem[];
   } | null>(null);
   const runClose = useRpc(closeTask);
 
@@ -486,10 +487,14 @@ export function TaskBoard({
   };
   const confirmAction = (task: TaskBoardItem, cleanup: boolean) => {
     closeMutation.reset();
-    setClosing({ task, cleanup });
+    // 固定确认时展示的任务，避免自动刷新悄悄扩大删除范围。
+    const otherOpenTasks = cleanup ? allTasks.filter(t =>
+      t.projectId === task.projectId && t.workspaceId === task.workspaceId &&
+      t.taskId !== task.taskId && t.status === "open") : [];
+    setClosing({ task, cleanup, otherOpenTasks });
   };
   const cleanupLabel = (task: TaskBoardItem) =>
-    task.status === "open" ? "关闭并清理工作区" : "清理工作区";
+    task.status === "open" ? "关闭并删除工作树" : "删除工作树";
 
   const metricCard = (label: string, value: string, hint?: string) => (
     <View
@@ -807,16 +812,27 @@ export function TaskBoard({
               )}
               {closing.cleanup && (
                 <>
-                  <Text style={normal}>将移除以下 Git 工作树，保留分支和任务记录。</Text>
+                  <Text style={{ ...normal, color: c.statusDanger, fontWeight: "600" }}>
+                    将永久删除以下工作树及全部文件，包括未提交、未跟踪和被忽略的文件。此操作不可撤销。
+                  </Text>
                   <Text selectable style={{ ...normal, fontSize: codeSize }}>
                     {closing.task.linkedPath}
                   </Text>
+                  {closing.otherOpenTasks.length > 0 && (
+                    <View style={{ gap: 6 }}>
+                      <Text style={normal}>同时关闭以下 {closing.otherOpenTasks.length} 个关联任务：</Text>
+                      {closing.otherOpenTasks.map(t => (
+                        <Text key={t.taskId} style={muted}>{t.goal} · {t.taskId}</Text>
+                      ))}
+                    </View>
+                  )}
+                  <Text style={normal}>保留 Git 分支和任务记录。</Text>
                 </>
               )}
               {(missingPermission || closeMutation.isError) && (
                 <Text style={{ ...muted, color: c.statusDanger }}>
                   {missingPermission
-                    ? "清理需要项目的 Git 读取、Git 写入和文件删除权限。"
+                    ? "删除工作树需要项目的 Git 读取、Git 写入和文件删除权限。"
                     : closeMutation.error?.message || "操作失败，请刷新后重试"}
                 </Text>
               )}
@@ -824,12 +840,17 @@ export function TaskBoard({
                 {action("取消", "X", () => setClosing(null), closeMutation.isPending)}
                 {action(
                   closeMutation.isPending ? "处理中..." :
-                    closing.cleanup ? cleanupLabel(closing.task) : "确认关闭",
+                    closing.cleanup ? "删除工作树和文件" : "确认关闭",
                   closing.cleanup ? "Trash2" : "CircleCheck",
                   () => {
                     const { projectId, taskId, workspaceId, updatedAt, status } = closing.task;
                     closeMutation.mutate({
                       projectId, taskId, workspaceId, updatedAt, status, cleanup: closing.cleanup,
+                      deletion: closing.cleanup ? {
+                        discardChanges: true,
+                        otherOpenTasks: closing.otherOpenTasks.map(({ taskId, updatedAt }) =>
+                          ({ taskId, updatedAt })),
+                      } : undefined,
                     });
                   },
                   closeMutation.isPending || missingPermission,

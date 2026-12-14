@@ -614,8 +614,18 @@ export class Tasks {
     }
     if (!workspaceId || root === this.box.workspaceRoot(projectId))
       throw new Denied("主工作区不可清理");
-    if (this.tasks.some(t => t !== task && t.rootKey === task.rootKey && t.status === "open"))
-      throw new Denied("工作区仍有其他进行中的任务");
+    const discard = input.deletion?.discardChanges === true;
+    const confirmed = new Map(input.deletion?.otherOpenTasks.map(t => [t.taskId, t.updatedAt]));
+    const verifySharedTasks = () => {
+      const others = this.tasks.filter(t =>
+        t !== task && t.rootKey === task.rootKey && t.status === "open");
+      if (!discard && others.length) throw new Denied("工作区仍有其他进行中的任务");
+      if (others.length !== confirmed.size || others.some(t =>
+        t.projectId !== projectId || t.workspaceId !== workspaceId ||
+        confirmed.get(t.taskId) !== t.updatedAt))
+        throw new Denied("关联任务已变化，请刷新后重新确认");
+    };
+    verifySharedTasks();
 
     const authorize = () => this.box.inWorkspace(projectId, workspaceId, () => {
       this.box.project(projectId, "gitRead");
@@ -625,7 +635,7 @@ export class Tasks {
     const target = authorize();
     this.writers.set(root, "cleanup");
     try {
-      const blocker = await cleanupBlocker(this.box, projectId, workspaceId, target)
+      const blocker = await cleanupBlocker(this.box, projectId, workspaceId, target, discard)
         .catch(() => "无法核实工作区状态");
       if (blocker) throw new Denied(blocker + "，未清理");
       if (isChecking?.(root)) throw new Denied("工作区有排队或运行中的检查，未清理");
@@ -634,17 +644,18 @@ export class Tasks {
       if (current.cwd !== root || current.gitDir !== target.gitDir || main.cwd === root ||
           !this.tasks.includes(task) || this.hasActiveTransaction(root))
         throw new Denied("任务或工作区已变化，请刷新后重新确认");
-      // 先持久化关闭状态。Git 拒绝删除时，仍可从已关闭任务重试。
-      if (task.status === "open") this.close(task);
+      verifySharedTasks();
       try {
-        await removeLinkedWorktree(main, root);
+        await removeLinkedWorktree(main, root, discard);
       } catch {
-        throw new Denied("任务已关闭，Git 清理失败，请检查工作树状态后重试");
+        throw new Denied("Git 删除工作树失败，请检查工作树状态后重试");
       }
       const cleanedProjectKey = rootKey(main.cwd);
+      const now = Date.now();
       this.persist(this.tasks.map(t =>
-        t.projectId === projectId && t.workspaceId === workspaceId && t.status === "closed"
-          ? { ...t, cleanedProjectKey } : t,
+        t.projectId === projectId && t.workspaceId === workspaceId &&
+        t.rootKey === task.rootKey && !t.cleanedProjectKey
+          ? { ...t, cleanedProjectKey, status: "closed", leaseUntil: 0, updatedAt: now } : t,
       ));
       return { cleaned: true };
     } finally {

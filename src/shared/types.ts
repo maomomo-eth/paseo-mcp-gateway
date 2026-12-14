@@ -233,6 +233,12 @@ export const closeTask = defineRpc({
     projectId: idSchema, taskId: idSchema, workspaceId: idSchema.optional(),
     status: z.enum(["open", "closed"]), updatedAt: z.int().nonnegative(),
     cleanup: z.boolean(),
+    deletion: z.strictObject({
+      discardChanges: z.literal(true),
+      otherOpenTasks: z.array(z.strictObject({
+        taskId: idSchema, updatedAt: z.int().nonnegative(),
+      })).max(200),
+    }).optional(),
   }),
   output: z.object({ cleaned: z.boolean() }),
 });

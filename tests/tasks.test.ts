@@ -105,6 +105,73 @@ test("面板可仅关闭再清理；拒绝误删主工作区、共享工作树�
   assert.equal(tasks.board().filter(t => t.workspaceCleaned).length, 2);
 });
 
+test("从已关闭任务确认删除整个工作树，一并关闭列出的任务并保留分支和其他工作树", async (t) => {
+  const { tasks, input, linked, root, dir, git, create, box } = setupLinked(t);
+  const sibling = path.join(dir, "sibling");
+  git("worktree", "add", "-q", "-b", "sibling", sibling);
+  const untouched = create("其他工作树", workspaceId("p", root, sibling));
+  await tasks.closeFromPanel({ ...input, cleanup: false });
+  const closed = tasks.board().find(t => t.taskId === input.taskId)!;
+  const other = create("共用工作树", input.workspaceId);
+  git("-C", linked, "-c", "user.name=Example", "-c", "user.email=test@example.com",
+    "commit", "-qm", "work", "--allow-empty");
+  const head = git("rev-parse", "feature");
+  fs.appendFileSync(path.join(linked, ".gitignore"), "extra\n");
+  for (const file of ["staged", "untracked", "ignored.local"])
+    fs.writeFileSync(path.join(linked, file), "changed");
+  git("-C", linked, "add", "staged");
+  const request = closeTask.input.parse({
+    ...input, status: closed.status, updatedAt: closed.updatedAt,
+    deletion: { discardChanges: true, otherOpenTasks: [
+      { taskId: other.taskId, updatedAt: other.updatedAt },
+    ] },
+  });
+  assert.deepEqual(await tasks.closeFromPanel(request), { cleaned: true });
+  assert.ok(!fs.existsSync(linked));
+  assert.equal(git("rev-parse", "feature"), head);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.ok(fs.existsSync(path.join(sibling, ".gitignore")));
+  const board = new Tasks(box).panelBoard();
+  assert.equal(board.length, 3);
+  assert.equal(board.find(t => t.taskId === untouched.taskId)?.status, "open");
+  for (const task of board.filter(t => t.workspaceId === input.workspaceId)) {
+    assert.equal(task.status, "closed");
+    assert.equal(task.leaseUntil, 0);
+    assert.equal(task.workspaceCleaned, true);
+  }
+});
+
+test("删除确认不会覆盖新增或已变化的共享任务，也不能绕过权限、检查和工作树锁", async (t) => {
+  const { tasks, input, linked, git, create, permissions, root } = setupLinked(t);
+  const deletion = { discardChanges: true, otherOpenTasks: [] } as const;
+  const request = closeTask.input.parse({ ...input, deletion });
+  const main = create("主工作区", workspaceId("p", root, root));
+  await assert.rejects(tasks.closeFromPanel({ ...main, cleanup: true, deletion: request.deletion }), /主工作区/);
+  permissions.fsDelete = false;
+  await assert.rejects(tasks.closeFromPanel(request), Denied);
+  permissions.fsDelete = true;
+  await assert.rejects(tasks.closeFromPanel(request, () => true), /运行中的检查/);
+  git("worktree", "lock", linked);
+  await assert.rejects(tasks.closeFromPanel(request), /锁定/);
+  git("worktree", "unlock", linked);
+  const other = create("新增任务", input.workspaceId);
+  await assert.rejects(tasks.closeFromPanel(request), /关联任务已变化/);
+  request.deletion!.otherOpenTasks.push({ taskId: other.taskId, updatedAt: 0 });
+  await assert.rejects(tasks.closeFromPanel(request), /关联任务已变化/);
+  assert.ok(tasks.board().every(t => t.status === "open"));
+  assert.ok(fs.existsSync(linked));
+});
+
+test("删除工作树时保护嵌套的其他工作树", async (t) => {
+  const { tasks, input, linked, git } = setupLinked(t);
+  const nested = path.join(linked, "nested");
+  git("worktree", "add", "-q", "-b", "nested", nested);
+  await assert.rejects(tasks.closeFromPanel({
+    ...input, deletion: { discardChanges: true, otherOpenTasks: [] },
+  }), /目录中还有其他工作树/);
+  assert.ok(fs.existsSync(path.join(nested, ".gitignore")));
+});
+
 test("面板清理与巡检一致，拒绝后台检查和未合入主工作树的提交", async (t) => {
   const { tasks, input, linked, git } = setupLinked(t);
   await assert.rejects(tasks.closeFromPanel(input, root => root === linked), /运行中的检查/);
