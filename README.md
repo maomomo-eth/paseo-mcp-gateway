@@ -10,6 +10,33 @@
 > [!NOTE]
 > 本插件仅提供 OAuth MCP 入口，默认监听本机 `127.0.0.1:6769` 并由同机 HTTPS 反代或托管隧道转发；初始项目列表为空、新项目权限默认全部关闭、默认开启网页优先模式；所有管理操作均通过 Paseo RPC 完成，不暴露 HTTP 管理接口。
 
+## 一键安装
+
+在已启用插件的 Paseo 主机上运行以下命令。要求 Paseo 0.21.1 及以上、Git、Node.js 及 npm，建议使用 Node.js 22。安装会下载锁定的运行依赖并准备插件入口。
+
+```bash
+paseo plugin add git:maomomo-eth/paseo-mcp-gateway --ref v1.0.0
+paseo plugin ls paseo-mcp-gateway
+```
+
+状态为 `running` 后，从侧栏打开 **MCP Gateway**，按[人工操作指引](#人工操作指引照着点即可)配置公网入口、授权项目并配对。安装不会自动开放项目权限。Cloudflared、GOST 和 Docker 按需单独配置。
+
+**升级或回退**：先备份配置，在 Git 托管安装中用以下命令切换到指定版本。将标签换成目标发行版，切换前确认数据格式兼容。已有路径安装请勿同时启用第二份网关。
+
+```bash
+paseo plugin update paseo-mcp-gateway --ref v1.0.0
+```
+
+**离线安装**：从 [GitHub Releases](https://github.com/maomomo-eth/paseo-mcp-gateway/releases) 下载带版本号的插件 ZIP 和对应的 `.sha256` 文件，不要使用 GitHub 自动生成的源码包。以 Linux 为例，在空目录中校验并解压：
+
+```bash
+sha256sum -c paseo-mcp-gateway-v1.0.0.zip.sha256
+unzip paseo-mcp-gateway-v1.0.0.zip
+paseo plugin add "$PWD/paseo-mcp-gateway"
+```
+
+离线安装不需要运行 npm，须保留解压目录。更新时先校验新包，替换原目录内的插件文件，再执行 `paseo plugin reload paseo-mcp-gateway`。
+
 ## 快速导航
 
 - [架构与核心特性](#架构与核心特性)

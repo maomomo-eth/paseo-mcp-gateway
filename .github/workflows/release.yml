@@ -1,0 +1,60 @@
+name: Publish Paseo plugin
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          if-no-files-found: error
+          path: |
+            dist/paseo-mcp-gateway-*.zip
+            dist/paseo-mcp-gateway-*.zip.sha256
+
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          file="paseo-mcp-gateway-$TAG.zip"
+          sha256sum -c "$file.sha256"
+          unzip -t "$file"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" "$file" "$file.sha256" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Paseo MCP Gateway $TAG" --generate-notes \
+            --notes "安装：\`paseo plugin add git:$GITHUB_REPOSITORY --ref $TAG\`
+
+          升级或回退：\`paseo plugin update paseo-mcp-gateway --ref $TAG\`
+
+          离线安装：下载下方 $file 和校验文件，校验后解压，按目录安装。首次启用后请在网关面板配置 HTTPS 入口和项目授权。"

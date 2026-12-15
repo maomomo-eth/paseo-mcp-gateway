@@ -42,6 +42,7 @@ import {
 import { GeminiActions } from "./GeminiActions";
 import { StoragePanel } from "./StoragePanel";
 import { TaskBoard } from "./TaskBoard";
+import { version } from "../shared/version";
 import { serializeBackup } from "./backup";
 import {
   clearStaleCloudflaredSecrets,
@@ -712,6 +713,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
         <View style={{ flex: 1, minWidth: 110, gap: 3 }}>
           <View style={row}>
             <Text style={{ ...normal, fontSize: base + 2, fontWeight: "600" }}>MCP Gateway</Text>
+            <Text style={muted}>{version === "dev" ? version : "v" + version}</Text>
             <Text style={{ ...muted, color: running ? c.statusSuccess : c.foregroundMuted }}>
               {running ? "运行中" : "已停止"}
             </Text>

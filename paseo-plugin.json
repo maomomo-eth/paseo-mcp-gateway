@@ -1,6 +1,10 @@
 {
   "id": "paseo-mcp-gateway",
   "name": "MCP Gateway",
+  "build": [
+    ["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+    ["node", "scripts/prepare-plugin.mjs", "--managed"]
+  ],
   "description": "提供外部 OAuth MCP 接入、项目授权、多工作树任务、隔离验证、GOST 与 Cloudflared 隧道及调用审计。",
   "requirements": { "paseo": ">=0.21.1" }
 }

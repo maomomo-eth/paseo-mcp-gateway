@@ -1,5 +1,8 @@
 node_modules/
 dist/
+/client/
+/server/
+/shared/
 .gateway/
 .sandbox-*/
 .integration-*/
