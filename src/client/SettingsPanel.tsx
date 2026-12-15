@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useRef, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
   type PluginSurfaceProps,
   usePaseo,
@@ -49,8 +49,19 @@ import {
 } from "./relay-draft";
 import { copyToClipboard, downloadBackup } from "./web";
 
+const tabs = [
+  { id: "tasks", label: "任务", icon: "ListChecks" },
+  { id: "projects", label: "项目", icon: "FolderGit2" },
+  { id: "gateway", label: "接入", icon: "Network" },
+  { id: "storage", label: "存储", icon: "HardDrive" },
+  { id: "logs", label: "日志", icon: "Activity" },
+] as const;
+type Tab = (typeof tabs)[number]["id"];
+
 function Section({
   theme,
+  visible,
+  primary,
   title,
   summary,
   trailing,
@@ -59,6 +70,8 @@ function Section({
   children,
 }: {
   theme: PluginSurfaceProps["theme"];
+  visible: boolean;
+  primary: boolean;
   title: string;
   summary?: string;
   trailing?: ReactNode;
@@ -68,10 +81,14 @@ function Section({
 }) {
   const c = theme.colors;
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{
+      display: visible ? "flex" : "none", gap: 10,
+      borderTopWidth: primary ? 0 : 1, borderColor: c.border,
+    }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <Pressable
-          accessibilityRole="button"
+          disabled={primary}
+          accessibilityRole={primary ? "header" : "button"}
           accessibilityLabel={title}
           accessibilityState={{ expanded }}
           onPress={toggle}
@@ -84,15 +101,15 @@ function Section({
             backgroundColor: pressed ? c.surface2 : "transparent",
           })}
         >
-          <Icon
+          {!primary && <Icon
             name={expanded ? "ChevronDown" : "ChevronRight"}
             size={16}
             color={c.foregroundMuted}
-          />
+          />}
           <Text
             style={{
               color: c.foreground,
-              fontSize: theme.fontSize?.base ?? 14,
+              fontSize: (theme.fontSize?.base ?? 14) + (primary ? 3 : 0),
               fontWeight: "600",
               flexShrink: 1,
             }}
@@ -101,6 +118,7 @@ function Section({
           </Text>
           {summary && (
             <Text
+              numberOfLines={2}
               style={{
                 color: c.foregroundMuted,
                 flexShrink: 1,
@@ -313,17 +331,21 @@ function ProjectChoices({
 }
 
 function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
+  const [tab, setTab] = useState<Tab>("tasks");
+  const scroll = useRef<NativeScrollView>(null);
   const call = useRpc(management);
   const status = useRpc(relayStatus);
   const relay = useQuery({
     queryKey: ["gateway", host.id, "relay"],
     queryFn: () => status({}),
+    enabled: tab === "gateway",
     refetchInterval: 3000,
   });
   const cfStatusRpc = useRpc(cloudflaredStatus);
   const cloudflaredQuery = useQuery({
     queryKey: ["gateway", host.id, "cloudflared"],
     queryFn: () => cfStatusRpc({}),
+    enabled: tab === "gateway",
     refetchInterval: 3000,
   });
   const cfBinaryRpc = useRpc(cloudflaredBinary);
@@ -335,15 +357,17 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
     tasks: true,
     globalRules: false,
     projects: true,
-    storage: false,
-    gateway: false,
+    storage: true,
+    gateway: true,
     gost: false,
     cloudflared: false,
-    logs: false,
+    logs: true,
     backup: false,
   });
-  const section = (key: keyof typeof expanded) => ({
+  const section = (key: keyof typeof expanded, page: Tab) => ({
     theme,
+    visible: tab === page,
+    primary: key === page,
     expanded: expanded[key],
     toggle: () => setExpanded((prev) => ({ ...prev, [key]: !prev[key] })),
   });
@@ -366,14 +390,14 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   const history = useQuery({
     queryKey: ["gateway", host.id, "recent"],
     queryFn: () => logs({}),
-    enabled: expanded.logs,
+    enabled: tab === "logs",
     refetchInterval: 3000,
   });
   const cfBinary = useQuery({
     queryKey: ["gateway", host.id, "cloudflared-binary"],
     queryFn: () => cfBinaryRpc({ action: "info" }),
-    enabled:
-      expanded.cloudflared || !!(draft ?? current.data?.config)?.server.cloudflared,
+    enabled: (q) => !!q.state.data?.installing || (tab === "gateway" &&
+        (expanded.cloudflared || !!(draft ?? current.data?.config)?.server.cloudflared)),
     refetchInterval: (q) => (q.state.data?.installing ? 1000 : 5000),
   });
   const installCf = useMutation({
@@ -432,7 +456,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
       accessibilityRole="button"
       accessibilityLabel={label}
       disabled={change.isPending || installCf.isPending}
-      onHoverIn={() => setHover(label)}
+      onHoverIn={() => !show && setHover(label)}
       onHoverOut={() => setHover("")}
       onPress={fn}
       style={({ pressed }) => ({
@@ -680,33 +704,25 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
   };
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }}>
-      <View
-        style={{
-          ...row,
-          padding: 12,
-          borderBottomWidth: 1,
-          borderColor: c.border,
-        }}
-      >
-        <Text
-          style={{
-            ...normal,
-            fontWeight: "600",
-            color: running ? c.statusSuccess : c.foregroundMuted,
-          }}
-        >
-          {running ? "运行中" : "已停止"}
-        </Text>
-        <Text style={{ ...muted, flexGrow: 1, flexShrink: 1 }}>
-          {hover ||
-            notice ||
-            current.data?.error ||
-            (draft
-              ? "未保存"
-              : saved.server.publicOrigin
-                ? saved.server.publicOrigin + "/mcp"
-                : "未配置 HTTPS 域名")}
-        </Text>
+      <View style={{
+        ...row, paddingHorizontal: layout.compact ? 12 : 24,
+        paddingVertical: 12, backgroundColor: c.surface1,
+      }}>
+        <Icon name="Network" size={21} color={c.foreground} />
+        <View style={{ flex: 1, minWidth: 110, gap: 3 }}>
+          <View style={row}>
+            <Text style={{ ...normal, fontSize: base + 2, fontWeight: "600" }}>MCP Gateway</Text>
+            <Text style={{ ...muted, color: running ? c.statusSuccess : c.foregroundMuted }}>
+              {running ? "运行中" : "已停止"}
+            </Text>
+          </View>
+          <Text numberOfLines={1} ellipsizeMode="middle" selectable style={muted}>
+            {hover || (saved.server.publicOrigin ? saved.server.publicOrigin + "/mcp" : "未配置 HTTPS 域名")}
+          </Text>
+        </View>
+        {!draft && (
+          <Text style={muted}>{saved.webFirst ? "网页优先" : "常规模式"} · {saved.projects.length} 个项目</Text>
+        )}
         {draft &&
           action("Undo2", "放弃修改", () => {
             setDraft(undefined);
@@ -716,42 +732,66 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           })}
         {(draft || current.data?.error) && action("Save", "保存", save, true)}
       </View>
+      {(notice || current.data?.error || draft) && (
+        <Text accessibilityLiveRegion="polite" style={{
+          ...muted, paddingHorizontal: layout.compact ? 12 : 24, paddingVertical: 6,
+          color: current.data?.error ? c.statusDanger : c.foregroundMuted,
+        }}>
+          {notice || current.data?.error || "有未保存的修改"}
+        </Text>
+      )}
+      <View style={{
+        flexDirection: "row", paddingHorizontal: layout.compact ? 4 : 16,
+        borderBottomWidth: 1, borderColor: c.border,
+      }}>
+        {tabs.map(item => {
+          const selected = item.id === tab;
+          const color = selected ? c.foreground : c.foregroundMuted;
+          return (
+            <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected }}
+              onPress={() => {
+                scroll.current?.scrollTo({ y: 0, animated: false });
+                setTab(item.id);
+              }}
+              style={({ pressed }) => ({
+                flex: 1, maxWidth: 126, flexDirection: layout.compact ? "column" : "row",
+                alignItems: "center", justifyContent: "center", gap: layout.compact ? 3 : 7,
+                minHeight: layout.compact ? 56 : 46, borderBottomWidth: 2,
+                borderBottomColor: selected ? c.accent : "transparent",
+                backgroundColor: pressed ? c.surface2 : "transparent",
+              })}
+            >
+              <Icon name={item.icon} color={color} size={16} />
+              <Text style={{ color, fontSize: layout.compact ? small : base, fontWeight: selected ? "600" : "400" }}>
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
       <ScrollView
+        ref={scroll}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ padding: layout.compact ? 12 : 24, gap: 20 }}
+        contentContainerStyle={{
+          paddingHorizontal: layout.compact ? 12 : 24, paddingTop: 10, paddingBottom: 32,
+          alignSelf: "center", width: "100%", maxWidth: 1120, gap: 12,
+        }}
         key={epoch}
       >
         <Section
-          {...section("tasks")}
+          {...section("tasks", "tasks")}
           title="任务中心"
-          summary="状态、租约、检查、独立完成率、人工委派与工作区清理"
         >
           <TaskBoard
             host={host}
             theme={theme}
             projects={saved.projects}
             globalRules={saved.globalRules}
-            enabled={expanded.tasks}
+            enabled={tab === "tasks"}
           />
         </Section>
         <Section
-          {...section("globalRules")}
-          title="全局配置"
-          summary="Provider、Agent 模式与拒绝规则"
-        >
-          <Text style={muted}>
-            每行一项，也可用逗号分隔。项目可单独覆盖 Provider 和 Agent 模式，拒绝规则始终叠加。
-          </Text>
-          <RuleFields
-            theme={theme}
-            rules={cfg.globalRules}
-            update={(delta) =>
-              edit({ globalRules: { ...cfg.globalRules, ...delta } })
-            }
-          />
-        </Section>
-        <Section
-          {...section("projects")}
+          {...section("projects", "projects")}
           title={"授权项目 · " + cfg.projects.length}
           trailing={action("Plus", "添加项目", () => setPicking(true), true)}
         >
@@ -856,9 +896,24 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           })}
         </Section>
         <Section
-          {...section("storage")}
+          {...section("globalRules", "projects")}
+          title="全局配置"
+          summary="Provider、Agent 模式与拒绝规则"
+        >
+          <Text style={muted}>
+            每行一项，也可用逗号分隔。项目可单独覆盖 Provider 和 Agent 模式，拒绝规则始终叠加。
+          </Text>
+          <RuleFields
+            theme={theme}
+            rules={cfg.globalRules}
+            update={(delta) =>
+              edit({ globalRules: { ...cfg.globalRules, ...delta } })
+            }
+          />
+        </Section>
+        <Section
+          {...section("storage", "storage")}
           title="存储管理"
-          summary="工作树用量、隔离验证与回收站"
         >
           <SettingsInput
             label="工作树根目录"
@@ -869,8 +924,8 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           />
           <StoragePanel theme={theme} projects={saved.projects} />
         </Section>
-        <Section {...section("gateway")} title="Gemini 与网关">
-          {running && !draft && (
+        <Section {...section("gateway", "gateway")} title="Gemini 与网关">
+          {tab === "gateway" && running && !draft && (
             <GeminiActions
               key={saved.server.publicOrigin}
               theme={theme}
@@ -912,7 +967,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
               : "公网入口未启用"}
           </Text>
         </Section>
-        <Section {...section("gost")} title="GOST Relay" summary={relaySummary}>
+        <Section {...section("gost", "gateway")} title="GOST Relay" summary={relaySummary}>
           <SettingsSwitch
             label="启用 GOST Relay"
             value={cfg.server.gostRelay}
@@ -1022,7 +1077,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           )}
         </Section>
         <Section
-          {...section("cloudflared")}
+          {...section("cloudflared", "gateway")}
           title="Cloudflared 隧道"
           summary={cfSummary}
         >
@@ -1169,7 +1224,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
             </>
           )}
         </Section>
-        <Section {...section("backup")} title="配置备份">
+        <Section {...section("backup", "gateway")} title="配置备份">
           <Text style={muted}>
             仅导出已保存的配置，包含项目路径与权限，不含密码和 OAuth 凭据。
           </Text>
@@ -1180,7 +1235,7 @@ function HostSettings({ theme, layout, host }: PluginSurfaceProps) {
           </View>
         </Section>
         <Section
-          {...section("logs")}
+          {...section("logs", "logs")}
           title="最近调用"
           trailing={
             expanded.logs &&

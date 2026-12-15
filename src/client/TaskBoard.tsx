@@ -397,6 +397,8 @@ export function TaskBoard({
 }: TaskBoardProps) {
   const fetchTasks = useRpc(taskBoard);
   const [filter, setFilter] = useState<FilterKind>("all");
+  const [search, setSearch] = useState("");
+  const [detailId, setDetailId] = useState("");
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>(
     {},
   );
@@ -437,9 +439,16 @@ export function TaskBoard({
     [allTasks, now],
   );
   const visibleTasks = useMemo(
-    () =>
-      allTasks.filter((t) => (filter === "all" ? true : t.status === filter)),
-    [allTasks, filter],
+    () => {
+      const term = search.trim().toLowerCase();
+      return allTasks
+        .filter(t => (filter === "all" || t.status === filter) &&
+          (!term || [t.goal, t.taskId, t.projectId, projectById.get(t.projectId)?.name, t.workspaceId]
+            .some(value => value?.toLowerCase().includes(term))))
+        .sort((a, b) => Number(b.status === "open") - Number(a.status === "open") ||
+          b.updatedAt - a.updatedAt);
+    },
+    [allTasks, filter, search, projectById],
   );
 
   const c = theme.colors;
@@ -500,17 +509,15 @@ export function TaskBoard({
     <View
       style={{
         minWidth: 120,
+        flexBasis: "22%",
         flexGrow: 1,
-        padding: 10,
-        gap: 2,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: c.border,
-        backgroundColor: c.surface1,
+        paddingHorizontal: 8,
+        paddingVertical: 6,
+        gap: 3,
       }}
     >
       <Text style={muted}>{label}</Text>
-      <Text style={{ ...normal, fontWeight: "600" }}>{value}</Text>
+      <Text style={{ ...normal, fontSize: base + 8, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{value}</Text>
       {hint && <Text style={muted}>{hint}</Text>}
     </View>
   );
@@ -561,7 +568,7 @@ export function TaskBoard({
 
   return (
     <View style={{ gap: 12 }}>
-      <View style={row}>
+      <View style={{ ...row, backgroundColor: c.surface1, padding: 8, borderRadius: 8 }}>
         {metricCard(
           "任务数量",
           `${summary.total}`,
@@ -581,26 +588,45 @@ export function TaskBoard({
       </View>
 
       <View style={{ ...row, justifyContent: "space-between" }}>
-        <View style={row}>
+        <View style={{ ...row, gap: 4 }}>
           {filterButton("all", `全部 (${summary.total})`)}
           {filterButton("open", `进行中 (${summary.open})`)}
           {filterButton("closed", `已关闭 (${summary.closed})`)}
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="刷新任务中心"
-          onPress={() => void query.refetch()}
-          style={({ pressed }) => ({
-            ...row,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            borderRadius: 6,
-            backgroundColor: pressed ? c.surface2 : c.surface1,
-          })}
-        >
-          <Icon name="RefreshCw" size={14} color={c.foreground} />
-          <Text style={{ fontSize: small, color: c.foreground }}>刷新</Text>
-        </Pressable>
+        <View style={{ ...row, flexGrow: 1, flexBasis: 230, maxWidth: 480 }}>
+          <View style={{ ...row, flexWrap: "nowrap", flex: 1, borderWidth: 1, borderColor: c.border,
+            borderRadius: 6, paddingHorizontal: 10, minHeight: 36 }}>
+            <Icon name="Search" size={15} color={c.foregroundMuted} />
+            <TextInput
+              accessibilityLabel="搜索任务"
+              placeholder="项目、任务或 ID"
+              placeholderTextColor={c.foregroundMuted}
+              value={search}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={setSearch}
+              style={{ ...normal, flex: 1, minWidth: 0, paddingVertical: 6 }}
+            />
+            {!!search && <Pressable accessibilityRole="button" accessibilityLabel="清空搜索"
+              hitSlop={8} onPress={() => setSearch("")}>
+              <Icon name="X" size={15} color={c.foregroundMuted} />
+            </Pressable>}
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="刷新任务中心"
+            onPress={() => void query.refetch()}
+            style={({ pressed }) => ({
+              ...row,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 6,
+              backgroundColor: pressed ? c.surface2 : c.surface1,
+            })}
+          >
+            <Icon name="RefreshCw" size={14} color={c.foreground} />
+          </Pressable>
+        </View>
       </View>
 
       {query.isPending && !query.data ? (
@@ -622,6 +648,7 @@ export function TaskBoard({
             const canDelegate =
               task.status === "open" &&
               Boolean(project?.permissions.allowAgentOrchestration);
+            const details = detailId === task.taskId;
             const showAllFiles = Boolean(expandedFiles[task.taskId]);
             const shownFiles = showAllFiles
               ? task.changedFiles
@@ -645,135 +672,133 @@ export function TaskBoard({
                   backgroundColor: c.surface1,
                 }}
               >
-                <View style={{ ...row, justifyContent: "space-between" }}>
-                  <View style={{ ...row, flex: 1 }}>
-                    <Text
-                      style={{
-                        fontSize: small,
-                        fontWeight: "600",
-                        color:
-                          task.status === "open"
-                            ? c.statusSuccess
-                            : c.foregroundMuted,
-                      }}
-                    >
-                      {task.status === "open" ? "进行中" : "已关闭"}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={task.goal}
+                  accessibilityState={{ expanded: details }}
+                  onPress={() => setDetailId(details ? "" : task.taskId)}
+                  style={({ pressed }) => ({
+                    flexDirection: "row", alignItems: "center", gap: 10, opacity: pressed ? 0.7 : 1,
+                  })}
+                >
+                  <Icon name={details ? "ChevronDown" : "ChevronRight"} size={16} color={c.foregroundMuted} />
+                  <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
+                    <Text style={{ ...normal, fontWeight: "600" }} numberOfLines={details ? undefined : 2}>
+                      {task.goal}
                     </Text>
-                    <Text style={{ ...normal, fontWeight: "600" }}>
-                      {project?.name ?? task.projectId}
-                    </Text>
-                    <Text selectable style={muted}>
-                      {task.taskId}
-                    </Text>
-                    {task.workspaceId && (
-                      <Text style={muted}>工作树 {task.workspaceId}</Text>
-                    )}
-                  </View>
-                  <Text
-                    style={{
-                      fontSize: small,
-                      fontWeight: "600",
-                      color: checkColor,
-                    }}
-                  >
-                    {check.label}
-                  </Text>
-                </View>
-
-                <Text style={{ ...normal, fontWeight: "600" }}>
-                  {task.goal}
-                </Text>
-                {!!task.summary && <Text style={muted}>{task.summary}</Text>}
-
-                <View style={row}>
-                  <Text
-                    style={{
-                      fontSize: small,
-                      color: lease.active
-                        ? c.statusSuccess
-                        : lease.expired
-                          ? c.statusDanger
-                          : c.foregroundMuted,
-                    }}
-                  >
-                    {lease.label}
-                  </Text>
-                  <Text style={muted}>
-                    · 更新于 {new Date(task.updatedAt).toLocaleString()}
-                  </Text>
-                </View>
-
-                <View style={row}>
-                  <Text style={muted}>
-                    MCP 调用 {task.stats.calls}（写入 {task.stats.writes} · 失败{" "}
-                    {task.stats.failed}）
-                  </Text>
-                  <Text style={muted}>· Agent 次数 {task.agentCalls}</Text>
-                  <Text
-                    style={{
-                      fontSize: small,
-                      color:
-                        task.agentCalls === 0
-                          ? c.statusSuccess
-                          : c.foregroundMuted,
-                    }}
-                  >
-                    · {task.agentCalls === 0 ? "MCP 独立推进" : "含 Agent 协作"}
-                  </Text>
-                </View>
-
-                <View style={{ gap: 4 }}>
-                  {task.workspaceCleaned ? (
-                    <Text style={muted}>工作区已清理</Text>
-                  ) : task.changedFiles.length === 0 ? (
-                    <Text style={muted}>尚无记录的变更文件</Text>
-                  ) : (
-                    <>
-                      <Text style={muted}>
-                        变更文件（{task.changedFiles.length}）
+                    <View style={row}>
+                      <Text style={{ ...muted, color: task.status === "open" ? c.statusSuccess : c.foregroundMuted }}>
+                        {task.status === "open" ? "进行中" : "已关闭"}
                       </Text>
-                      {shownFiles.map((file) => (
-                        <Text
-                          key={file}
-                          selectable
-                          style={{ fontSize: codeSize, color: c.foreground }}
-                        >
-                          {file}
-                        </Text>
-                      ))}
-                      {task.changedFiles.length > 5 && (
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() =>
-                            setExpandedFiles((prev) => ({
-                              ...prev,
-                              [task.taskId]: !showAllFiles,
-                            }))
-                          }
-                        >
-                          <Text
-                            style={{
-                              fontSize: small,
-                              color: c.foreground,
-                              textDecorationLine: "underline",
-                            }}
-                          >
-                            {showAllFiles
-                              ? "收起文件列表"
-                              : `展开其余 ${task.changedFiles.length - 5} 个文件`}
-                          </Text>
-                        </Pressable>
-                      )}
-                    </>
-                  )}
-                </View>
+                      <Text numberOfLines={1} style={{ ...muted, flexShrink: 1 }}>
+                        {project?.name ?? task.projectId}
+                      </Text>
+                      <Text style={muted}>
+                        {task.workspaceCleaned ? "工作树已删除" : task.changedFiles.length + " 个文件"}
+                      </Text>
+                      <Text style={muted}>{new Date(task.updatedAt).toLocaleDateString()}</Text>
+                      {lease.active && <Text style={{ ...muted, color: c.statusSuccess }}>{lease.label}</Text>}
+                    </View>
+                  </View>
+                  <Text style={{ ...muted, color: checkColor, fontWeight: "600" }}>{check.label}</Text>
+                </Pressable>
+                {details && (
+                  <View style={{ gap: 8, paddingTop: 10, borderTopWidth: 1, borderColor: c.border }}>
+                    {!!task.summary && <Text selectable style={normal}>{task.summary}</Text>}
+                    <Text selectable style={muted}>任务 ID · {task.taskId}</Text>
+                    {task.workspaceId && <Text selectable style={muted}>工作树 · {task.workspaceId}</Text>}
 
+                    <View style={row}>
+                      <Text
+                        style={{
+                          fontSize: small,
+                          color: lease.active
+                            ? c.statusSuccess
+                            : lease.expired
+                              ? c.statusDanger
+                              : c.foregroundMuted,
+                        }}
+                      >
+                        {lease.label}
+                      </Text>
+                      <Text style={muted}>
+                        · 更新于 {new Date(task.updatedAt).toLocaleString()}
+                      </Text>
+                    </View>
+
+                    <View style={row}>
+                      <Text style={muted}>
+                        MCP 调用 {task.stats.calls}（写入 {task.stats.writes} · 失败{" "}
+                        {task.stats.failed}）
+                      </Text>
+                      <Text style={muted}>· Agent 次数 {task.agentCalls}</Text>
+                      <Text
+                        style={{
+                          fontSize: small,
+                          color:
+                            task.agentCalls === 0
+                              ? c.statusSuccess
+                              : c.foregroundMuted,
+                        }}
+                      >
+                        · {task.agentCalls === 0 ? "MCP 独立推进" : "含 Agent 协作"}
+                      </Text>
+                    </View>
+
+                    <View style={{ gap: 4 }}>
+                      {task.workspaceCleaned ? (
+                        <Text style={muted}>工作区已清理</Text>
+                      ) : task.changedFiles.length === 0 ? (
+                        <Text style={muted}>尚无记录的变更文件</Text>
+                      ) : (
+                        <>
+                          <Text style={muted}>
+                            变更文件（{task.changedFiles.length}）
+                          </Text>
+                          {shownFiles.map((file) => (
+                            <Text
+                              key={file}
+                              selectable
+                              style={{ fontSize: codeSize, color: c.foreground }}
+                            >
+                              {file}
+                            </Text>
+                          ))}
+                          {task.changedFiles.length > 5 && (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() =>
+                                setExpandedFiles((prev) => ({
+                                  ...prev,
+                                  [task.taskId]: !showAllFiles,
+                                }))
+                              }
+                            >
+                              <Text
+                                style={{
+                                  fontSize: small,
+                                  color: c.foreground,
+                                  textDecorationLine: "underline",
+                                }}
+                              >
+                                {showAllFiles
+                                  ? "收起文件列表"
+                                  : `展开其余 ${task.changedFiles.length - 5} 个文件`}
+                              </Text>
+                            </Pressable>
+                          )}
+                        </>
+                      )}
+                    </View>
+
+                  </View>
+                )}
                 {(task.status === "open" || task.linkedPath) && (
                   <View style={{ ...row, justifyContent: "space-between" }}>
                     {canDelegate ? (
                       action("人工委派给 Agent…", "Bot", () => setDelegating(task),
                         false, `人工确认委派任务 ${task.taskId}`)
-                    ) : task.status === "open" && (
+                    ) : details && task.status === "open" && (
                       <Text style={muted}>
                         项目未开启“调度 Paseo Agent”权限，无法委派
                       </Text>
